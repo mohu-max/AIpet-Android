@@ -1,6 +1,6 @@
 # AIpet Android
 
-> 💻 **Windows 桌面版传送门**：[AIpet Windows（敬请期待 / 链接预留）](#)
+> 💻 **Windows 桌面版传送门**：[AIpet (Windows 桌面端)](https://github.com/mohu-max/AIpet)
 
 一款开源的 Android 悬浮 AI 桌宠应用（Jetpack Compose + Material 3），支持跨应用悬浮陪伴与贴边半藏拖拽、熄屏自动暂停看屏、纯内存隐私看屏吐槽、多模态 VLM 主动对话与无限制记忆、思考跳动小点点与 4 种情绪特效、纯气泡静音模式与双语音引擎（Android 原生离线 TTS / OpenAI 兼容 TTS，完美支持本地 CosyVoice 3 API）、相册导入 PNG/GIF/WebP 自定义立绘，以及实时 Token 消耗统计与彩色运行日志监控。
 
