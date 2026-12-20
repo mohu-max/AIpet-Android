@@ -1,0 +1,29 @@
+# Gradle & Build
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+release_output/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local configuration (SDK path, local secrets, signing properties)
+local.properties
+keystore.properties
+
+# IDE & Local Agent Config
+.idea/
+*.iml
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
+
+# Keystores & Certificates
+*.jks
+*.keystore
+*.p12

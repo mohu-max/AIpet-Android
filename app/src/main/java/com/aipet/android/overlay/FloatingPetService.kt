@@ -1,0 +1,1456 @@
+package com.aipet.android.overlay
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.aipet.android.AiPetApplication
+import com.aipet.android.MainActivity
+import com.aipet.android.R
+import com.aipet.android.capture.ScreenCapturePermissionActivity
+import com.aipet.android.data.TtsBackend
+import com.aipet.android.monitor.AppLogger
+import com.aipet.android.pet.PetWatchCoordinator
+import com.aipet.android.skin.PetSkinItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
+
+    companion object {
+        const val ACTION_START = "com.aipet.android.action.START_PET"
+        const val ACTION_STOP = "com.aipet.android.action.STOP_PET"
+        const val ACTION_TOGGLE_VISIBILITY = "com.aipet.android.action.TOGGLE_VISIBILITY"
+        const val ACTION_SHOW_PET = "com.aipet.android.action.SHOW_PET"
+        const val ACTION_HIDE_PET = "com.aipet.android.action.HIDE_PET"
+        const val ACTION_RESET_POSITION = "com.aipet.android.action.RESET_POSITION"
+        const val ACTION_SPEAK_AND_BUBBLE = "com.aipet.android.action.SPEAK_AND_BUBBLE"
+        const val EXTRA_SPEAK_TEXT = "extra_speak_text"
+        const val EXTRA_SPEAK_EMOTION = "extra_speak_emotion"
+
+        // Phase 2A actions
+        const val ACTION_GRANT_MEDIA_PROJECTION = "com.aipet.android.action.GRANT_MEDIA_PROJECTION"
+        const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
+        const val ACTION_SET_AUTO_WATCH = "com.aipet.android.action.SET_AUTO_WATCH"
+        const val EXTRA_AUTO_WATCH_ENABLED = "extra_auto_watch_enabled"
+        const val ACTION_ROAST_NOW = "com.aipet.android.action.ROAST_NOW"
+        const val ACTION_TEST_VISION = "com.aipet.android.action.TEST_VISION"
+        const val ACTION_USER_CHAT = "com.aipet.android.action.USER_CHAT"
+        const val EXTRA_CHAT_TEXT = "extra_chat_text"
+        const val EXTRA_ATTACH_SCREENSHOT = "extra_attach_screenshot"
+
+        private const val SUSPEND_REASON_CAPSULE_MENU = "capsule_menu"
+
+        private const val NOTIFICATION_CHANNEL_ID = "aipet_floating_service_channel"
+        private const val ALERT_CHANNEL_ID = "aipet_alert_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val ALERT_NOTIFICATION_ID = 1002
+        private const val DOUBLE_TAP_TIMEOUT_MS = 230L
+        private const val BUBBLE_AUTO_HIDE_DELAY_MS = 2000L
+        // Visual pet body stays ~80dp x 80dp; outer overlay adds safe transparent margins
+        // (~22dp top for ••• / sparkles / marks, ~13dp left/right for ±7° wobble & upper-right marks)
+        private const val BASE_OVERLAY_W_DP = 106
+        private const val BASE_OVERLAY_H_DP = 108
+    }
+
+    private lateinit var app: AiPetApplication
+    private lateinit var windowManager: WindowManager
+    private lateinit var notificationManager: NotificationManager
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var petView: PetAvatarView? = null
+    private var petParams: WindowManager.LayoutParams? = null
+
+    private var menuView: View? = null
+    private var menuParams: WindowManager.LayoutParams? = null
+
+    private var bubbleView: TextView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+
+    private var isPetVisible = true
+    private var isDarkTheme = false
+    private var isTtsEnabled = true
+    private var isOpenAiTtsBackend = false
+    private var currentPetScale = 1.0f
+    private var savedPosXRatio: Float? = null
+    private var savedPosYRatio: Float? = null
+    private var hasAppliedInitialSavedPos = false
+    private var currentSkin: PetSkinItem = PetSkinItem.BUILT_IN
+    private var hasMediaProjectionFgs = false
+    private var screenReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    app.watchCoordinator.onScreenOff()
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    app.watchCoordinator.onScreenUnlocked()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    if (km == null || !km.isKeyguardLocked) {
+                        app.watchCoordinator.onScreenUnlocked()
+                    }
+                }
+            }
+        }
+    }
+
+    private var lastTapUpTime = 0L
+    private var pendingSingleTapRunnable: Runnable? = null
+    private var pendingBubbleHideRunnable: Runnable? = null
+
+    private val density: Float
+        get() = resources.displayMetrics.density
+
+    private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    override fun onCreate() {
+        super.onCreate()
+        app = application as AiPetApplication
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        ensureNotificationChannels()
+        registerScreenStateReceiver()
+        app.watchCoordinator.attachDelegate(this)
+
+        serviceScope.launch {
+            app.settingsRepository.settingsFlow.collect { settings ->
+                val themeChanged = isDarkTheme != settings.isDarkTheme
+                isDarkTheme = settings.isDarkTheme
+                isTtsEnabled = settings.voice.ttsEnabled
+                isOpenAiTtsBackend = settings.voice.backend == TtsBackend.OPENAI
+                savedPosXRatio = settings.petPosXRatio
+                savedPosYRatio = settings.petPosYRatio
+                petView?.setDarkTheme(isDarkTheme)
+
+                // Restore persisted position if overlay attached before first DataStore emission
+                if (!hasAppliedInitialSavedPos) {
+                    hasAppliedInitialSavedPos = true
+                    val pView = petView
+                    val pParams = petParams
+                    val rx = savedPosXRatio
+                    val ry = savedPosYRatio
+                    if (pView != null && pParams != null && rx != null && ry != null) {
+                        val full = getFullScreenBounds()
+                        pParams.x = (rx * full.width() - pParams.width * 0.5f).roundToInt()
+                        pParams.y = (ry * full.height() - pParams.height * 0.5f).roundToInt()
+                        clampPetPosition(updateWindow = true)
+                    }
+                }
+                if (themeChanged && menuView != null) {
+                    hideQuickMenu()
+                }
+                if (themeChanged) {
+                    bubbleView?.let { applyBubbleStyle(it) }
+                }
+
+                // Hot-swap custom skin
+                val resolvedSkin = app.skinManager.resolveSkinById(settings.activeSkinId)
+                currentSkin = resolvedSkin
+                petView?.setSkin(resolvedSkin)
+
+                // Live smooth pet resize
+                val clampedScale = settings.petScale.coerceIn(0.5f, 2.0f)
+                if (kotlin.math.abs(clampedScale - currentPetScale) > 0.001f) {
+                    currentPetScale = clampedScale
+                    applyPetScaleToOverlay(clampedScale)
+                }
+            }
+        }
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching {
+            unregisterReceiver(screenStateReceiver)
+        }
+        screenReceiverRegistered = false
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopPetService()
+                return START_NOT_STICKY
+            }
+
+            ACTION_GRANT_MEDIA_PROJECTION -> {
+                handleGrantMediaProjection(intent)
+            }
+
+            ACTION_SET_AUTO_WATCH -> {
+                val enable = intent.getBooleanExtra(EXTRA_AUTO_WATCH_ENABLED, false)
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
+                    app.watchCoordinator.setAutoWatch(enable)
+                }
+            }
+
+            ACTION_ROAST_NOW -> {
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
+                    app.watchCoordinator.triggerManualRoast()
+                }
+            }
+
+            ACTION_TEST_VISION -> {
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = false)) {
+                    app.watchCoordinator.runTestVision()
+                }
+            }
+
+            ACTION_USER_CHAT -> {
+                val text = intent.getStringExtra(EXTRA_CHAT_TEXT).orEmpty()
+                val attach = intent.getBooleanExtra(EXTRA_ATTACH_SCREENSHOT, false)
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
+                    app.watchCoordinator.submitUserChat(text, attach)
+                }
+            }
+
+            ACTION_TOGGLE_VISIBILITY -> {
+                if (petView == null) {
+                    if (!ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
+                        return START_NOT_STICKY
+                    }
+                }
+                if (isPetVisible) hidePetToNotification() else showPetFromNotification()
+            }
+
+            ACTION_HIDE_PET -> {
+                hidePetToNotification()
+            }
+
+            ACTION_SHOW_PET -> {
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
+                    showPetFromNotification()
+                }
+            }
+
+            ACTION_RESET_POSITION -> {
+                resetPetToDefaultPosition()
+            }
+
+            ACTION_SPEAK_AND_BUBBLE -> {
+                val text = intent.getStringExtra(EXTRA_SPEAK_TEXT).orEmpty()
+                val emotion = intent.getStringExtra(EXTRA_SPEAK_EMOTION).orEmpty()
+                val draftOverride = app.ttsManager.consumePendingTestDraft()
+                if (text.isNotBlank()) {
+                    if (petView != null && isPetVisible) {
+                        triggerSimpleBubbleAndSpeak(text, emotion, draftOverride)
+                    } else {
+                        app.ttsManager.speak(
+                            text = text,
+                            emotion = emotion,
+                            voiceConfigOverride = draftOverride,
+                            onError = { err ->
+                                app.petRuntimeState.postNotice("语音测试异常：${err.take(70)}")
+                            }
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                // ACTION_START or system restart: ALWAYS start with SPECIAL_USE only
+                if (!Settings.canDrawOverlays(this)) {
+                    app.petRuntimeState.setServiceRunning(false)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (ensureForegroundRunning(withMediaProjection = false, attachOverlayIfPermitted = true)) {
+                    showPetFromNotification()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val view = petView
+        val params = petParams
+        if (view != null && params != null) {
+            val rx = savedPosXRatio
+            val ry = savedPosYRatio
+            if (rx != null && ry != null) {
+                val full = getFullScreenBounds()
+                params.x = (rx * full.width() - params.width * 0.5f).roundToInt()
+                params.y = (ry * full.height() - params.height * 0.5f).roundToInt()
+            }
+            clampPetPosition(updateWindow = true)
+        }
+        app.screenCaptureEngine.onDisplayConfigurationChanged()
+        if (bubbleView != null) {
+            repositionBubble()
+        }
+        if (menuView != null) {
+            hideQuickMenu()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterScreenStateReceiver()
+        cancelPendingCallbacks()
+        app.watchCoordinator.detachDelegate()
+        app.screenCaptureEngine.stopProjection()
+        app.ttsManager.stopSpeaking()
+        removeAllOverlays()
+        hasMediaProjectionFgs = false
+        app.petRuntimeState.setServiceRunning(false)
+        serviceScope.cancel()
+    }
+
+    // ---------------------- MediaProjection Compliant Upgrade ----------------------
+
+    private fun handleGrantMediaProjection(intent: Intent) {
+        val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+        }
+        val pendingAction = intent.getStringExtra(ScreenCapturePermissionActivity.EXTRA_PENDING_ACTION)
+            ?: ScreenCapturePermissionActivity.PENDING_ENABLE_AUTO_WATCH
+        val pendingChatText = intent.getStringExtra(ScreenCapturePermissionActivity.EXTRA_CHAT_TEXT).orEmpty()
+
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            app.petRuntimeState.postNotice("屏幕共享授权未通过。")
+            return
+        }
+
+        // Step 1 (CRITICAL Android 14/15 rule):
+        // Upgrade foreground service to SPECIAL_USE | MEDIA_PROJECTION BEFORE calling getMediaProjection()
+        val attachOverlay = pendingAction != ScreenCapturePermissionActivity.PENDING_TEST_VISION ||
+            petView != null
+        val fgsOk = ensureForegroundRunning(
+            withMediaProjection = true,
+            attachOverlayIfPermitted = attachOverlay
+        )
+        if (!fgsOk) {
+            app.petRuntimeState.postNotice("无法升级前台服务权限以启用看屏，请检查通知权限。")
+            return
+        }
+
+        // Step 2: Obtain MediaProjection & register Callback BEFORE createVirtualDisplay()
+        try {
+            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpManager.getMediaProjection(resultCode, data)
+            if (projection == null) {
+                app.petRuntimeState.postNotice("获取系统屏幕共享句柄失败，请重试。")
+                return
+            }
+
+            app.screenCaptureEngine.startProjection(projection) {
+                mainHandler.post {
+                    onMediaProjectionStoppedBySystem()
+                }
+            }
+            hasMediaProjectionFgs = true
+            app.petRuntimeState.setScreenCapturePermission(true)
+            updateNotification()
+        } catch (e: Exception) {
+            hasMediaProjectionFgs = false
+            app.petRuntimeState.setScreenCapturePermission(false)
+            app.petRuntimeState.postNotice("启动屏幕捕获引擎失败：${e.localizedMessage ?: "未知错误"}")
+            return
+        }
+
+        // Step 3: Dispatch the action that triggered permission request
+        when (pendingAction) {
+            ScreenCapturePermissionActivity.PENDING_ENABLE_AUTO_WATCH -> {
+                app.watchCoordinator.setAutoWatch(true)
+            }
+            ScreenCapturePermissionActivity.PENDING_ROAST_NOW -> {
+                app.watchCoordinator.triggerManualRoast()
+            }
+            ScreenCapturePermissionActivity.PENDING_TEST_VISION -> {
+                app.watchCoordinator.runTestVision()
+            }
+            ScreenCapturePermissionActivity.PENDING_CHAT_WITH_SCREEN -> {
+                if (pendingChatText.isNotBlank()) {
+                    app.watchCoordinator.submitUserChat(pendingChatText, attachScreenshot = true)
+                }
+            }
+        }
+    }
+
+    private fun onMediaProjectionStoppedBySystem() {
+        hasMediaProjectionFgs = false
+        app.watchCoordinator.onScreenProjectionStopped()
+        if (petView != null) {
+            // Downgrade foreground service back to SPECIAL_USE while keeping pet alive
+            ensureForegroundRunning(withMediaProjection = false, attachOverlayIfPermitted = false)
+            updateNotification()
+        } else {
+            // Service was only started temporarily for vision test without overlay
+            stopPetService()
+        }
+    }
+
+    private fun ensureForegroundRunning(
+        withMediaProjection: Boolean,
+        attachOverlayIfPermitted: Boolean
+    ): Boolean {
+        val notification = buildNotification(isVisible = isPetVisible)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val fgsType = if (withMediaProjection) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsType = if (withMediaProjection) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            if (!withMediaProjection) {
+                app.petRuntimeState.setServiceRunning(false)
+                stopSelf()
+            }
+            return false
+        }
+
+        if (attachOverlayIfPermitted && Settings.canDrawOverlays(this) && petView == null) {
+            createAndAttachPetView()
+        }
+
+        app.petRuntimeState.setServiceRunning(
+            running = true,
+            visible = petView != null && isPetVisible
+        )
+        return true
+    }
+
+    private fun stopPetService() {
+        AppLogger.i("正在关闭悬浮桌宠前台服务")
+        cancelPendingCallbacks()
+        app.watchCoordinator.stopAllAndReset(keepMemory = true)
+        app.screenCaptureEngine.stopProjection()
+        app.ttsManager.stopSpeaking()
+        removeAllOverlays()
+        hasMediaProjectionFgs = false
+        app.petRuntimeState.setServiceRunning(false)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun hidePetToNotification() {
+        isPetVisible = false
+        hideQuickMenu()
+        hideBubbleImmediate()
+        petView?.visibility = View.GONE
+        app.watchCoordinator.onPetHidden()
+        app.petRuntimeState.setPetVisible(false)
+        updateNotification()
+    }
+
+    private fun showPetFromNotification() {
+        if (!Settings.canDrawOverlays(this)) return
+        if (petView == null) {
+            createAndAttachPetView()
+        }
+        isPetVisible = true
+        petView?.visibility = View.VISIBLE
+        clampPetPosition(updateWindow = true)
+        app.petRuntimeState.setPetVisible(true)
+        app.watchCoordinator.onPetShown()
+        updateNotification()
+    }
+
+    // ---------------------- OverlayDelegate Callbacks ----------------------
+
+    override fun getExcludeRects(): List<Rect> {
+        val rects = mutableListOf<Rect>()
+        val pView = petView
+        val pParams = petParams
+        if (pView != null && pParams != null && pView.visibility == View.VISIBLE) {
+            val w = maxOf(pView.width, pParams.width)
+            val h = maxOf(pView.height, pParams.height)
+            rects.add(Rect(pParams.x, pParams.y, pParams.x + w, pParams.y + h))
+        }
+        val bView = bubbleView
+        val bParams = bubbleParams
+        if (bView != null && bParams != null && bView.visibility == View.VISIBLE) {
+            val w = if (bView.width > 0) bView.width else bView.measuredWidth
+            val h = if (bView.height > 0) bView.height else bView.measuredHeight
+            if (w > 0 && h > 0) {
+                rects.add(Rect(bParams.x, bParams.y, bParams.x + w, bParams.y + h))
+            }
+        }
+        val mView = menuView
+        val mParams = menuParams
+        if (mView != null && mParams != null && mView.visibility == View.VISIBLE) {
+            val w = if (mView.width > 0) mView.width else mView.measuredWidth
+            val h = if (mView.height > 0) mView.height else mView.measuredHeight
+            if (w > 0 && h > 0) {
+                rects.add(Rect(mParams.x, mParams.y, mParams.x + w, mParams.y + h))
+            }
+        }
+        return rects
+    }
+
+    override fun isPetVisible(): Boolean = petView != null && isPetVisible
+
+    override fun onPetMoodChanged(mood: String) {
+        petView?.setMood(mood)
+    }
+
+    override fun showBubbleText(text: String) {
+        showBubble(text)
+    }
+
+    override fun scheduleBubbleAutoHide() {
+        scheduleBubbleAutoHideInternal()
+    }
+
+    override fun fadeOutBubbleNow() {
+        fadeOutBubbleImmediateInternal()
+    }
+
+    override fun onWatchStateUpdated() {
+        updateNotification()
+    }
+
+    override fun showCircuitBreakerAlert(message: String) {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            201,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val alert = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pet_notification)
+            .setContentTitle("AIpet 自动看屏已熔断暂停")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openPending)
+            .build()
+        runCatching {
+            notificationManager.notify(ALERT_NOTIFICATION_ID, alert)
+        }
+    }
+
+    // ---------------------- Notifications ----------------------
+
+    private fun ensureNotificationChannels() {
+        val serviceChannel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+        }
+        val alertChannel = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "AIpet 状态与熔断提醒",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "当自动看屏连续报错触发防风控熔断时提醒用户"
+        }
+        notificationManager.createNotificationChannel(serviceChannel)
+        notificationManager.createNotificationChannel(alertChannel)
+    }
+
+    private fun updateNotification() {
+        runCatching {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(isVisible = isPetVisible))
+        }
+    }
+
+    private fun buildNotification(isVisible: Boolean): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openAppPending = PendingIntent.getActivity(
+            this,
+            100,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleIntent = Intent(this, FloatingPetService::class.java).apply {
+            action = ACTION_TOGGLE_VISIBILITY
+        }
+        val togglePending = PendingIntent.getService(
+            this,
+            101,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, FloatingPetService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            102,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val runtime = app.petRuntimeState.state.value
+        val toggleLabel = if (isVisible) "隐藏小人" else "显示小人"
+        val statusText = when {
+            !isVisible -> "小人已藏进通知栏 · 点击“显示小人”唤回"
+            runtime.circuitBreakerTripped -> "⚠️ ${runtime.watchStatusDetail}"
+            runtime.autoWatchEnabled -> "👀 ${runtime.watchStatusDetail}"
+            else -> "悬浮桌宠已就绪 · 单击菜单 / 双击看屏吐槽"
+        }
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pet_notification)
+            .setContentTitle("AIpet 桌宠运行中")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openAppPending)
+            .addAction(0, toggleLabel, togglePending)
+            .addAction(0, "关闭服务", stopPending)
+            .build()
+    }
+
+    // ---------------------- Floating Pet Window & Gestures ----------------------
+
+    private fun computeOverlaySizePx(scale: Float): Pair<Int, Int> {
+        val clamped = scale.coerceIn(0.5f, 2.0f)
+        val rawW = (dp(BASE_OVERLAY_W_DP) * clamped).roundToInt()
+        val rawH = (dp(BASE_OVERLAY_H_DP) * clamped).roundToInt()
+        val safe = getSafeScreenBounds()
+        val maxAllowed = (minOf(safe.width(), safe.height()) * 0.72f).roundToInt().coerceAtLeast(dp(56))
+        val outW = rawW.coerceIn(dp(52), maxAllowed)
+        val outH = rawH.coerceIn(dp(54), maxAllowed)
+        return Pair(outW, outH)
+    }
+
+    private fun applyPetScaleToOverlay(scale: Float) {
+        val view = petView ?: return
+        val params = petParams ?: return
+        val (newW, newH) = computeOverlaySizePx(scale)
+        if (params.width == newW && params.height == newH) return
+
+        val oldCenterX = params.x + params.width / 2
+        val oldCenterY = params.y + params.height / 2
+        params.width = newW
+        params.height = newH
+        params.x = oldCenterX - newW / 2
+        params.y = oldCenterY - newH / 2
+
+        clampPetPosition(updateWindow = false)
+        safeUpdateViewLayout(view, params)
+        persistPetPosition(params)
+        if (bubbleView != null) {
+            repositionBubble()
+        }
+        if (menuView != null) {
+            hideQuickMenu()
+        }
+    }
+
+    private fun resetPetToDefaultPosition() {
+        hasAppliedInitialSavedPos = true
+        savedPosXRatio = null
+        savedPosYRatio = null
+        serviceScope.launch {
+            app.settingsRepository.resetPetPosition()
+        }
+        val view = petView ?: return
+        val params = petParams ?: return
+        val (defX, defY) = computeDefaultPetPosition(params.width, params.height)
+        params.x = defX
+        params.y = defY
+        clampPetPosition(updateWindow = true)
+        if (bubbleView != null) {
+            repositionBubble()
+        }
+        if (menuView != null) {
+            hideQuickMenu()
+        }
+        AppLogger.i("已将悬浮小人复位至屏幕默认位置")
+    }
+
+    private fun computeDefaultPetPosition(overlayW: Int, overlayH: Int): Pair<Int, Int> {
+        val safeBounds = getSafeScreenBounds()
+        val approxSideInset = (overlayW * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+        val defX = (safeBounds.right - overlayW + approxSideInset / 2 - dp(6)).coerceAtLeast(safeBounds.left)
+        val defY = safeBounds.top + ((safeBounds.height() - overlayH) * 0.40f).roundToInt()
+        return Pair(defX, defY)
+    }
+
+    private fun persistPetPosition(params: WindowManager.LayoutParams) {
+        hasAppliedInitialSavedPos = true
+        val full = getFullScreenBounds()
+        if (full.width() <= 0 || full.height() <= 0) return
+        val xRatio = (params.x + params.width * 0.5f) / full.width().toFloat()
+        val yRatio = (params.y + params.height * 0.5f) / full.height().toFloat()
+        savedPosXRatio = xRatio
+        savedPosYRatio = yRatio
+        serviceScope.launch {
+            app.settingsRepository.setPetPositionRatio(xRatio, yRatio)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createAndAttachPetView() {
+        val (overlayW, overlayH) = computeOverlaySizePx(currentPetScale)
+        val fullBounds = getFullScreenBounds()
+        val rx = savedPosXRatio
+        val ry = savedPosYRatio
+        val (initX, initY) = if (rx != null && ry != null) {
+            Pair(
+                (rx * fullBounds.width() - overlayW * 0.5f).roundToInt(),
+                (ry * fullBounds.height() - overlayH * 0.5f).roundToInt()
+            )
+        } else {
+            computeDefaultPetPosition(overlayW, overlayH)
+        }
+
+        val params = WindowManager.LayoutParams(
+            overlayW,
+            overlayH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = initX
+            y = initY
+        }
+
+        val view = PetAvatarView(this).apply {
+            setDarkTheme(isDarkTheme)
+            setSkin(currentSkin)
+        }
+
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0
+        var startY = 0
+        var touchDownRawX = 0f
+        var touchDownRawY = 0f
+        var isDragging = false
+
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    touchDownRawX = event.rawX
+                    touchDownRawY = event.rawY
+                    isDragging = false
+                    triggerTouchHaptic(v)
+                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.PRESSED)
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - touchDownRawX
+                    val dy = event.rawY - touchDownRawY
+                    if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        isDragging = true
+                        cancelPendingSingleTap()
+                        hideQuickMenu()
+                        view.setTouchInteractionState(PetAvatarView.TouchInteractionState.DRAGGING)
+                    }
+                    if (isDragging) {
+                        params.x = (startX + dx).roundToInt()
+                        params.y = (startY + dy).roundToInt()
+                        clampPetPosition(updateWindow = false)
+                        safeUpdateViewLayout(view, params)
+                        if (bubbleView != null) {
+                            repositionBubble()
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
+                    if (isDragging) {
+                        clampPetPosition(updateWindow = true)
+                        persistPetPosition(params)
+                        if (bubbleView != null) {
+                            repositionBubble()
+                        }
+                    } else {
+                        handlePetTap()
+                    }
+                    isDragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
+                    if (isDragging) {
+                        clampPetPosition(updateWindow = true)
+                        persistPetPosition(params)
+                    }
+                    isDragging = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        petView = view
+        petParams = params
+        clampPetPosition(updateWindow = false)
+        try {
+            windowManager.addView(view, params)
+        } catch (_: Exception) {
+            petView = null
+            petParams = null
+        }
+    }
+
+    private fun triggerTouchHaptic(view: View) {
+        val performed = runCatching {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }.getOrDefault(false)
+
+        if (!performed) {
+            runCatching {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (vibrator?.hasVibrator() == true) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
+                    } else {
+                        vibrator.vibrate(VibrationEffect.createOneShot(15L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handlePetTap() {
+        val now = System.currentTimeMillis()
+        if (now - lastTapUpTime <= DOUBLE_TAP_TIMEOUT_MS) {
+            // Double tap -> immediate screen roast!
+            cancelPendingSingleTap()
+            lastTapUpTime = 0L
+            hideQuickMenu()
+            petView?.triggerBounce()
+            triggerImmediateRoastFlow()
+        } else {
+            lastTapUpTime = now
+            cancelPendingSingleTap()
+            val runnable = Runnable {
+                pendingSingleTapRunnable = null
+                petView?.triggerBounce()
+                toggleQuickMenu()
+            }
+            pendingSingleTapRunnable = runnable
+            mainHandler.postDelayed(runnable, DOUBLE_TAP_TIMEOUT_MS)
+        }
+    }
+
+    private fun triggerImmediateRoastFlow() {
+        if (app.screenCaptureEngine.isActive()) {
+            app.watchCoordinator.triggerManualRoast()
+        } else {
+            startActivity(
+                ScreenCapturePermissionActivity.createIntent(
+                    context = this,
+                    pendingAction = ScreenCapturePermissionActivity.PENDING_ROAST_NOW
+                )
+            )
+        }
+    }
+
+    private fun cancelPendingSingleTap() {
+        pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSingleTapRunnable = null
+    }
+
+    private fun toggleQuickMenu() {
+        if (menuView != null) {
+            hideQuickMenu()
+        } else {
+            showQuickMenu()
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showQuickMenu() {
+        val pParams = petParams ?: return
+        if (!isPetVisible) return
+        hideQuickMenu()
+
+        // Temporarily suspend auto-watch while capsule menu is visible
+        app.watchCoordinator.setSuspendReason(SUSPEND_REASON_CAPSULE_MENU, true)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(8)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(if (isDarkTheme) Color.parseColor("#EE1E293B") else Color.parseColor("#FAFFFFFF"))
+                setStroke(
+                    dp(1),
+                    if (isDarkTheme) Color.parseColor("#4F46E5") else Color.parseColor("#C7D2FE")
+                )
+            }
+            elevation = dp(8).toFloat()
+        }
+
+        val isAutoWatching = app.watchCoordinator.isAutoWatchEnabled()
+        val pauseOrResumeLabel = if (isAutoWatching) "⏸️ 暂停看屏" else "▶️ 开启看屏"
+        val voiceToggleLabel = if (isTtsEnabled) "🔊 语音" else "🔇 仅气泡"
+
+        val items = listOf(
+            "💬 对话" to {
+                hideQuickMenu()
+                startActivity(QuickChatActivity.createIntent(this))
+            },
+            "👀 吐槽" to {
+                hideQuickMenu()
+                triggerImmediateRoastFlow()
+            },
+            pauseOrResumeLabel to {
+                if (isAutoWatching) {
+                    app.watchCoordinator.setAutoWatch(false)
+                    hideQuickMenu()
+                } else {
+                    hideQuickMenu()
+                    app.petRuntimeState.requestAutoWatchToggle(this, true)
+                }
+            },
+            voiceToggleLabel to {
+                val nextEnabled = !isTtsEnabled
+                isTtsEnabled = nextEnabled
+                if (!nextEnabled) {
+                    app.ttsManager.stopSpeaking()
+                }
+                serviceScope.launch {
+                    app.settingsRepository.setTtsEnabled(nextEnabled)
+                }
+                val modeTip = if (nextEnabled) "已开启语音播报模式" else "已切换为仅气泡静音模式"
+                AppLogger.tts("胶囊菜单切换：$modeTip")
+                app.petRuntimeState.postNotice(modeTip)
+                hideQuickMenu()
+            },
+            "⚙️ 打开后台" to {
+                hideQuickMenu()
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                startActivity(intent)
+            },
+            "🙈 隐藏进通知栏" to {
+                hidePetToNotification()
+            }
+        )
+
+        items.forEachIndexed { idx, (label, action) ->
+            val btn = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(if (isDarkTheme) Color.parseColor("#F1F5F9") else Color.parseColor("#1E293B"))
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(if (isDarkTheme) Color.parseColor("#334155") else Color.parseColor("#EEF2FF"))
+                }
+                setOnClickListener { action() }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (idx > 0) topMargin = dp(6)
+            }
+            container.addView(btn, lp)
+        }
+
+        container.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(185), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dp(420), View.MeasureSpec.AT_MOST)
+        )
+        val menuW = container.measuredWidth
+        val menuH = container.measuredHeight
+        val safe = getSafeScreenBounds()
+        val gap = dp(6)
+        val sideInset = petView?.getSideEffectInsetPx()?.takeIf { it > 0 }
+            ?: (pParams.width * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+        // Clamp visible pet body edges to safe screen bounds so menu stays cleanly inside screen when pet is tucked off-edge
+        val visibleBodyLeft = (pParams.x + sideInset).coerceIn(safe.left, safe.right)
+        val visibleBodyRight = (pParams.x + pParams.width - sideInset).coerceIn(safe.left, safe.right)
+
+        val petCenterX = (pParams.x + pParams.width / 2).coerceIn(safe.left, safe.right)
+        val preferLeft = petCenterX > (safe.left + safe.right) / 2
+        var targetX = if (preferLeft) {
+            visibleBodyLeft - menuW - gap
+        } else {
+            visibleBodyRight + gap
+        }
+        if (targetX < safe.left) {
+            targetX = visibleBodyRight + gap
+        } else if (targetX + menuW > safe.right) {
+            targetX = visibleBodyLeft - menuW - gap
+        }
+        targetX = targetX.coerceIn(safe.left, (safe.right - menuW).coerceAtLeast(safe.left))
+
+        val visibleCenterY = (pParams.y + pParams.height / 2).coerceIn(safe.top, safe.bottom)
+        val targetY = (visibleCenterY - menuH / 2)
+            .coerceIn(safe.top, (safe.bottom - menuH).coerceAtLeast(safe.top))
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
+        }
+
+        container.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                hideQuickMenu()
+                true
+            } else {
+                false
+            }
+        }
+
+        container.alpha = 0f
+        container.scaleX = 0.92f
+        container.scaleY = 0.92f
+
+        menuView = container
+        menuParams = params
+        try {
+            windowManager.addView(container, params)
+            container.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(140L)
+                .start()
+        } catch (_: Exception) {
+            menuView = null
+            menuParams = null
+            app.watchCoordinator.setSuspendReason(SUSPEND_REASON_CAPSULE_MENU, false)
+        }
+    }
+
+    private fun hideQuickMenu() {
+        val view = menuView ?: return
+        menuView = null
+        menuParams = null
+        safeRemoveView(view)
+        app.watchCoordinator.setSuspendReason(SUSPEND_REASON_CAPSULE_MENU, false)
+    }
+
+    // ---------------------- Simple TTS Test Bubble & Shared Bubble Engine ----------------------
+
+    private fun triggerSimpleBubbleAndSpeak(
+        text: String,
+        emotion: String = "",
+        voiceOverride: com.aipet.android.data.VoiceSettings? = null
+    ) {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) return
+
+        val effectiveTtsEnabled = voiceOverride?.ttsEnabled ?: isTtsEnabled
+        val effectiveIsOpenAi = (voiceOverride?.backend == TtsBackend.OPENAI) ||
+            (voiceOverride == null && isOpenAiTtsBackend)
+
+        cancelPendingBubbleHide()
+        // Show bouncing • • • thinking/synthesizing indicator while waiting for remote OpenAI TTS
+        if (effectiveTtsEnabled && effectiveIsOpenAi) {
+            petView?.setMood("think")
+        }
+
+        app.ttsManager.speak(
+            text = cleanText,
+            emotion = emotion,
+            voiceConfigOverride = voiceOverride,
+            onStart = {
+                app.petRuntimeState.setLastBubbleText(cleanText)
+                showBubble(cleanText)
+                petView?.setMood("talk")
+                app.petRuntimeState.setSpeaking(effectiveTtsEnabled)
+            },
+            onComplete = {
+                petView?.setMood("idle")
+                app.petRuntimeState.setSpeaking(false)
+                if (effectiveTtsEnabled) {
+                    scheduleBubbleAutoHideInternal()
+                } else {
+                    fadeOutBubbleImmediateInternal()
+                }
+            },
+            onError = { err ->
+                petView?.setMood("idle")
+                app.petRuntimeState.postNotice("语音测试异常（已降级冒泡）：${err.take(70)}")
+            }
+        )
+    }
+
+    private fun showBubble(text: String) {
+        if (!isPetVisible || petParams == null) return
+        cancelPendingBubbleHide()
+
+        val view = bubbleView ?: TextView(this).also { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            tv.setLineSpacing(dp(2).toFloat(), 1.0f)
+            tv.setPadding(dp(14), dp(10), dp(14), dp(10))
+            tv.elevation = dp(6).toFloat()
+            applyBubbleStyle(tv)
+        }
+
+        applyBubbleStyle(view)
+        view.text = text
+        view.animate().cancel()
+
+        val safe = getSafeScreenBounds()
+        val maxBubbleWidth = minOf(dp(248), (safe.width() - dp(16)).coerceAtLeast(dp(120)))
+        view.maxWidth = maxBubbleWidth
+
+        val (bx, by) = computeBubblePosition(view, maxBubbleWidth, safe)
+
+        if (bubbleView == null) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = bx
+                y = by
+            }
+            view.alpha = 0f
+            bubbleView = view
+            bubbleParams = params
+            try {
+                windowManager.addView(view, params)
+                view.animate().alpha(1f).setDuration(180L).start()
+            } catch (_: Exception) {
+                bubbleView = null
+                bubbleParams = null
+            }
+        } else {
+            val params = bubbleParams ?: return
+            params.x = bx
+            params.y = by
+            view.alpha = 1f
+            safeUpdateViewLayout(view, params)
+        }
+    }
+
+    private fun applyBubbleStyle(tv: TextView) {
+        tv.setTextColor(if (isDarkTheme) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A"))
+        tv.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(if (isDarkTheme) Color.parseColor("#F21E293B") else Color.parseColor("#FAFFFFFF"))
+            setStroke(
+                dp(1),
+                if (isDarkTheme) Color.parseColor("#6366F1") else Color.parseColor("#A5B4FC")
+            )
+        }
+    }
+
+    private fun repositionBubble() {
+        val view = bubbleView ?: return
+        val params = bubbleParams ?: return
+        val safe = getSafeScreenBounds()
+        val maxBubbleWidth = minOf(dp(248), (safe.width() - dp(16)).coerceAtLeast(dp(120)))
+        val (bx, by) = computeBubblePosition(view, maxBubbleWidth, safe)
+        params.x = bx
+        params.y = by
+        safeUpdateViewLayout(view, params)
+    }
+
+    private fun computeBubblePosition(
+        tv: TextView,
+        maxBubbleWidth: Int,
+        safe: Rect
+    ): Pair<Int, Int> {
+        val pParams = petParams ?: return Pair(safe.left, safe.top)
+        tv.measure(
+            View.MeasureSpec.makeMeasureSpec(maxBubbleWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dp(260), View.MeasureSpec.AT_MOST)
+        )
+        val bw = tv.measuredWidth.coerceAtMost(maxBubbleWidth)
+        val bh = tv.measuredHeight
+        val gap = dp(6)
+        val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
+            ?: (pParams.height * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+
+        // Clamp horizontal anchor to visible screen so bubble stays cleanly flush against edge when pet hides off-screen
+        val visibleAnchorX = (pParams.x + pParams.width / 2).coerceIn(safe.left, safe.right)
+        val desiredX = visibleAnchorX - bw / 2
+        val clampedX = desiredX.coerceIn(safe.left, (safe.right - bw).coerceAtLeast(safe.left))
+
+        // Anchor bubble cleanly near the pet's visible head, strictly inside safe visible bounds
+        val headAnchorY = (pParams.y + (topInset * 0.55f).roundToInt()).coerceIn(safe.top, safe.bottom)
+        val bodyBottomY = (pParams.y + pParams.height).coerceIn(safe.top, safe.bottom)
+        val aboveY = headAnchorY - bh - gap
+        val belowY = bodyBottomY + gap
+        val chosenY = when {
+            aboveY >= safe.top -> aboveY
+            belowY + bh <= safe.bottom -> belowY
+            else -> aboveY.coerceIn(safe.top, (safe.bottom - bh).coerceAtLeast(safe.top))
+        }
+
+        return Pair(clampedX, chosenY)
+    }
+
+    private fun scheduleBubbleAutoHideInternal() {
+        cancelPendingBubbleHide()
+        val runnable = Runnable {
+            pendingBubbleHideRunnable = null
+            fadeOutBubbleImmediateInternal()
+        }
+        pendingBubbleHideRunnable = runnable
+        mainHandler.postDelayed(runnable, BUBBLE_AUTO_HIDE_DELAY_MS)
+    }
+
+    private fun fadeOutBubbleImmediateInternal() {
+        cancelPendingBubbleHide()
+        val view = bubbleView ?: return
+        view.animate()
+            .alpha(0f)
+            .setDuration(300L)
+            .withEndAction {
+                if (bubbleView === view) {
+                    hideBubbleImmediate()
+                }
+            }
+            .start()
+    }
+
+    private fun cancelPendingBubbleHide() {
+        pendingBubbleHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingBubbleHideRunnable = null
+    }
+
+    private fun hideBubbleImmediate() {
+        cancelPendingBubbleHide()
+        val view = bubbleView ?: return
+        view.animate().cancel()
+        bubbleView = null
+        bubbleParams = null
+        safeRemoveView(view)
+    }
+
+    /**
+     * 放宽出界拖拽范围（配合 FLAG_LAYOUT_NO_LIMITS）：
+     * - 左右与底部：最多允许小人可视身体藏出屏幕外 65%，强制保留 >= 35% 且 >= 40dp 在屏内，绝不拖丢；
+     * - 顶部：保持克制（仅允许透明特效区及极小部分头顶探入状态栏），避免与系统下拉通知栏手势冲突。
+     */
+    private fun clampPetPosition(updateWindow: Boolean) {
+        val view = petView ?: return
+        val params = petParams ?: return
+        val full = getFullScreenBounds()
+        val safe = getSafeScreenBounds()
+
+        val w = params.width
+        val h = params.height
+        val sideInset = view.getSideEffectInsetPx().takeIf { it > 0 }
+            ?: (w * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+        val topInset = view.getTopEffectInsetPx().takeIf { it > 0 }
+            ?: (h * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+        val bottomInset = view.getBottomEffectInsetPx().takeIf { it > 0 }
+            ?: (h * PetAvatarView.BOTTOM_EFFECT_MARGIN_RATIO).roundToInt()
+
+        val bodyW = (w - sideInset * 2).coerceAtLeast(dp(36))
+        val bodyH = (h - topInset - bottomInset).coerceAtLeast(dp(36))
+
+        // Left / Right: keep at least max(35% of bodyW, 40dp) inside visible screen [0, screenW]
+        val minVisibleW = maxOf((bodyW * 0.35f).roundToInt(), dp(40)).coerceAtMost(bodyW)
+        val minX = full.left + minVisibleW - (w - sideInset)
+        val maxX = (full.right - minVisibleW - sideInset).coerceAtLeast(minX)
+
+        // Top: conservative to avoid fighting Android notification shade pull-down
+        val minBodyTop = maxOf(dp(8), safe.top - (bodyH * 0.15f).roundToInt())
+        val minY = minBodyTop - topInset
+
+        // Bottom: allow hiding up to 65% of bodyH off bottom, keep at least max(35%, 40dp) inside screen
+        val minVisibleH = maxOf((bodyH * 0.35f).roundToInt(), dp(40)).coerceAtMost(bodyH)
+        val maxY = (full.bottom - minVisibleH - topInset).coerceAtLeast(minY)
+
+        params.x = params.x.coerceIn(minX, maxX)
+        params.y = params.y.coerceIn(minY, maxY)
+        if (updateWindow) {
+            safeUpdateViewLayout(view, params)
+        }
+    }
+
+    private fun getFullScreenBounds(): Rect {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Rect(windowManager.currentWindowMetrics.bounds)
+        } else {
+            val dm = resources.displayMetrics
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+        }
+    }
+
+    private fun getSafeScreenBounds(): Rect {
+        val margin = dp(8)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val bounds = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            Rect(
+                bounds.left + insets.left + margin,
+                bounds.top + insets.top + margin,
+                bounds.right - insets.right - margin,
+                bounds.bottom - insets.bottom - margin
+            )
+        } else {
+            val dm = resources.displayMetrics
+            val statusBarHeight = getFallbackStatusBarHeight()
+            val navBarHeight = getFallbackNavBarHeight()
+            Rect(
+                margin,
+                statusBarHeight + margin,
+                dm.widthPixels - margin,
+                dm.heightPixels - navBarHeight - margin
+            )
+        }
+    }
+
+    private fun getFallbackStatusBarHeight(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(28)
+    }
+
+    private fun getFallbackNavBarHeight(): Int {
+        val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
+    }
+
+    private fun cancelPendingCallbacks() {
+        cancelPendingSingleTap()
+        cancelPendingBubbleHide()
+    }
+
+    private fun removeAllOverlays() {
+        hideQuickMenu()
+        hideBubbleImmediate()
+        petView?.let { safeRemoveView(it) }
+        petView = null
+        petParams = null
+    }
+
+    private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams) {
+        runCatching {
+            if (view.isAttachedToWindow) {
+                windowManager.updateViewLayout(view, params)
+            }
+        }
+    }
+
+    private fun safeRemoveView(view: View) {
+        runCatching {
+            if (view.isAttachedToWindow) {
+                windowManager.removeViewImmediate(view)
+            }
+        }
+    }
+}

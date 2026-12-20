@@ -1,0 +1,515 @@
+package com.aipet.android.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Token
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aipet.android.monitor.LogEntry
+import com.aipet.android.monitor.LogLevel
+import com.aipet.android.monitor.TokenStatsSnapshot
+import com.aipet.android.monitor.TokenUsage
+import com.aipet.android.ui.theme.BlueAccent
+import com.aipet.android.ui.theme.BlueAccentLight
+import com.aipet.android.ui.theme.IndigoLight
+import com.aipet.android.ui.theme.IndigoPrimary
+import com.aipet.android.ui.theme.StatusGreen
+import com.aipet.android.ui.theme.StatusGreenDark
+import com.aipet.android.ui.theme.StatusRed
+import com.aipet.android.ui.theme.StatusRedDark
+import java.text.NumberFormat
+import java.util.Locale
+
+@Composable
+fun LogsScreen(
+    isDarkTheme: Boolean,
+    tokenStats: TokenStatsSnapshot,
+    logs: List<LogEntry>,
+    onEnsureDateFresh: () -> Unit,
+    onResetTokenStats: () -> Unit,
+    onClearLogs: () -> Unit,
+    onExportLogsText: (onlyWarnError: Boolean) -> String,
+    onShowMessage: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var onlyWarnError by rememberSaveable { mutableStateOf(false) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        onEnsureDateFresh()
+    }
+
+    val warnErrorCount = remember(logs) {
+        logs.count { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
+    }
+    val filteredLogs = remember(logs, onlyWarnError) {
+        if (onlyWarnError) {
+            logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
+        } else {
+            logs
+        }
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(filteredLogs.size) {
+        if (filteredLogs.isNotEmpty()) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = lastVisible >= (filteredLogs.size - 6).coerceAtLeast(0)
+            if (nearBottom || filteredLogs.size <= 15) {
+                listState.scrollToItem(filteredLogs.lastIndex)
+            }
+        }
+    }
+
+    val redColor = if (isDarkTheme) StatusRedDark else StatusRed
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. Token KPI Section Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Token,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Token 消耗统计",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            OutlinedButton(
+                onClick = { showResetConfirm = true },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RestartAlt,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("重置统计", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        // 2. Side-by-side KPI Cards (Session + Today)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            TokenKpiCard(
+                modifier = Modifier.weight(1f),
+                title = "本次会话",
+                subtitle = "内存实时统计",
+                requests = tokenStats.sessionRequests,
+                usage = tokenStats.session,
+                accentColor = if (isDarkTheme) IndigoLight else IndigoPrimary
+            )
+
+            TokenKpiCard(
+                modifier = Modifier.weight(1f),
+                title = "今日累计",
+                subtitle = tokenStats.todayDate,
+                requests = tokenStats.todayRequests,
+                usage = tokenStats.today,
+                accentColor = if (isDarkTheme) BlueAccentLight else BlueAccent
+            )
+        }
+
+        // 3. Real-Time Colored Log Terminal Card
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Terminal Header & Actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Terminal,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "实时运行日志",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = {
+                                val text = onExportLogsText(onlyWarnError)
+                                if (text.isBlank()) {
+                                    onShowMessage("当前没有可复制的日志")
+                                } else {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("AIpet Logs", text))
+                                    onShowMessage("已复制 ${filteredLogs.size} 条日志到剪贴板")
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "复制全部",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onClearLogs()
+                                onShowMessage("已清空内存日志")
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteSweep,
+                                contentDescription = "清空日志",
+                                tint = redColor,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Filter Chips Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = !onlyWarnError,
+                        onClick = { onlyWarnError = false },
+                        label = { Text("全部 (${logs.size})") }
+                    )
+                    FilterChip(
+                        selected = onlyWarnError,
+                        onClick = { onlyWarnError = true },
+                        label = { Text("仅警告与错误 ($warnErrorCount)") }
+                    )
+                }
+
+                // Colored Monospace Terminal Viewport
+                val terminalBg = if (isDarkTheme) Color(0xFF0A0F1D) else Color(0xFFF8FAFC)
+                val terminalBorder = if (isDarkTheme) Color(0xFF1E293B) else Color(0xFFE2E8F0)
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    color = terminalBg,
+                    border = BorderStroke(1.dp, terminalBorder)
+                ) {
+                    if (filteredLogs.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (onlyWarnError) "暂无警告或错误日志 ✨" else "暂无运行日志，启动桌宠或触发看屏/语音后将在此实时显示",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(20.dp)
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            items(filteredLogs, key = { it.id }) { entry ->
+                                LogLineRow(entry = entry, isDarkTheme = isDarkTheme)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reset Token Stats Confirmation Dialog
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("重置 Token 统计") },
+            text = { Text("确定要清零「本次会话」和「今日累计」的 Token 消耗统计吗？此操作不会影响历史日志。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetConfirm = false
+                        onResetTokenStats()
+                        onShowMessage("已重置 Token 消耗统计")
+                    }
+                ) {
+                    Text("确认重置", color = redColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TokenKpiCard(
+    modifier: Modifier = Modifier,
+    title: String,
+    subtitle: String,
+    requests: Int,
+    usage: TokenUsage,
+    accentColor: Color
+) {
+    val numFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.25f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(13.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = accentColor.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = "$requests 次",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = numFmt.format(usage.totalTokens),
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace
+                ),
+                color = accentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TokenBreakdownRow("输入", numFmt.format(usage.promptTokens))
+                TokenBreakdownRow("输出", numFmt.format(usage.completionTokens))
+                TokenBreakdownRow("缓存", numFmt.format(usage.cacheHitTokens))
+                TokenBreakdownRow("思考", numFmt.format(usage.reasoningTokens))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TokenBreakdownRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun LogLineRow(entry: LogEntry, isDarkTheme: Boolean) {
+    val levelColor = when (entry.level) {
+        LogLevel.INFO -> if (isDarkTheme) Color(0xFF94A3B8) else Color(0xFF475569)
+        LogLevel.CHAT -> if (isDarkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
+        LogLevel.VLM -> if (isDarkTheme) Color(0xFFA5B4FC) else Color(0xFF4F46E5)
+        LogLevel.TTS -> if (isDarkTheme) StatusGreenDark else StatusGreen
+        LogLevel.WARN -> if (isDarkTheme) Color(0xFFFBBF24) else Color(0xFFD97706)
+        LogLevel.ERROR -> if (isDarkTheme) StatusRedDark else StatusRed
+    }
+
+    val rowBg = when (entry.level) {
+        LogLevel.WARN -> levelColor.copy(alpha = if (isDarkTheme) 0.12f else 0.08f)
+        LogLevel.ERROR -> levelColor.copy(alpha = if (isDarkTheme) 0.16f else 0.10f)
+        else -> Color.Transparent
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(rowBg)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = entry.timestamp,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = levelColor.copy(alpha = 0.16f)
+        ) {
+            Text(
+                text = entry.level.tag,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = levelColor,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = entry.message,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp
+            ),
+            color = if (entry.level == LogLevel.ERROR || entry.level == LogLevel.WARN) {
+                levelColor
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            modifier = Modifier.weight(1f)
+        )
+    }
+}

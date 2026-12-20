@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">AIpet</string>
+    <string name="notification_channel_name">AIpet 悬浮桌宠服务</string>
+    <string name="notification_channel_desc">保持 AIpet 悬浮小人在后台稳定运行并提供快捷控制</string>
+</resources>

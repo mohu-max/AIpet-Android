@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left cat ear -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,42 L37,25 L47,36 Z" />
+    <!-- Right cat ear -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M77,42 L71,25 L61,36 Z" />
+    <!-- Cute rounded head -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,32 C72,32 82,42 82,56 C82,70 70,80 54,80 C38,80 26,70 26,56 C26,42 36,32 54,32 Z" />
+    <!-- Indigo inner visor -->
+    <path
+        android:fillColor="#EEF2FF"
+        android:pathData="M54,40 C66,40 73,46 73,56 C73,66 66,72 54,72 C42,72 35,66 35,56 C35,46 42,40 54,40 Z" />
+    <!-- Left eye -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M45,51 A4,4 0 1,0 45,59 A4,4 0 1,0 45,51 Z" />
+    <!-- Right eye -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M63,51 A4,4 0 1,0 63,59 A4,4 0 1,0 63,51 Z" />
+    <!-- Smile -->
+    <path
+        android:strokeColor="#4F46E5"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent"
+        android:pathData="M49,62 Q54,67 59,62" />
+</vector>
