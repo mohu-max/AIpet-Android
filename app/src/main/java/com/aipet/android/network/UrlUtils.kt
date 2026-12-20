@@ -308,6 +308,7 @@ object UrlUtils {
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+            .callTimeout(timeoutSec + 10L, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
 
@@ -410,6 +411,7 @@ object UrlUtils {
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+            .callTimeout(timeoutSec + 10L, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
 

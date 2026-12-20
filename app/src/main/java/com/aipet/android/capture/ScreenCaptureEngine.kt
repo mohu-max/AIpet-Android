@@ -14,9 +14,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Base64
 import android.view.WindowManager
+import com.aipet.android.monitor.AppLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.floor
@@ -48,8 +51,9 @@ class ScreenCaptureEngine(private val context: Context) {
         private const val THUMB_W = 160
         private const val THUMB_H = 90
         private const val PIXEL_CHANGE_DELTA = 15 // 0..255 luminance diff threshold
-        private const val FIRST_FRAME_WAIT_MAX_MS = 1200L
+        private const val FIRST_FRAME_WAIT_BEFORE_REBUILD_MS = 1800L
         private const val FIRST_FRAME_POLL_MS = 45L
+        private const val CAPTURE_HARD_TIMEOUT_MS = 5_000L
     }
 
     private val lock = Any()
@@ -141,21 +145,57 @@ class ScreenCaptureEngine(private val context: Context) {
             if (newW == captureWidth && newH == captureHeight && newDpi == captureDpi) return
             if (newW <= 0 || newH <= 0) return
 
-            runCatching {
-                virtualDisplay?.setSurface(null)
-                imageReader?.close()
-                val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2)
-                virtualDisplay?.resize(newW, newH, newDpi)
-                virtualDisplay?.setSurface(newReader.surface)
-                imageReader = newReader
-                captureWidth = newW
-                captureHeight = newH
-                captureDpi = newDpi
-                lastThumbLuma = null
-                lastThumbMask = null
-                lastRawBitmap?.recycle()
-                lastRawBitmap = null
+            rebuildImageReaderSurfaceLocked(newW, newH, newDpi, reason = "屏幕尺寸/旋转变更")
+        }
+    }
+
+    /**
+     * 安全重建 ImageReader 并重新挂载到现有 VirtualDisplay（Android 14/15 严禁对同一 MediaProjection 重复 createVirtualDisplay）。
+     * 调用方必须持有 lock。
+     */
+    private fun rebuildImageReaderSurfaceLocked(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        reason: String
+    ): Boolean {
+        val vd = virtualDisplay ?: return false
+        if (!active || width <= 0 || height <= 0) return false
+        return try {
+            runCatching { vd.setSurface(null) }
+            runCatching { imageReader?.close() }
+            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            vd.resize(width, height, dpi)
+            vd.setSurface(newReader.surface)
+            imageReader = newReader
+            captureWidth = width
+            captureHeight = height
+            captureDpi = dpi
+            lastThumbLuma = null
+            lastThumbMask = null
+            lastRawBitmap?.recycle()
+            lastRawBitmap = null
+            true
+        } catch (e: Exception) {
+            AppLogger.w("ImageReader / VirtualDisplay 重建失败（$reason）：${e.localizedMessage ?: e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun trySafeRebuildImageReader(reason: String): Boolean {
+        val (w, h, dpi) = queryDisplayMetrics()
+        synchronized(lock) {
+            if (!active || virtualDisplay == null) return false
+            val targetW = w.takeIf { it > 0 } ?: captureWidth
+            val targetH = h.takeIf { it > 0 } ?: captureHeight
+            val targetDpi = dpi.takeIf { it > 0 } ?: captureDpi
+            if (targetW <= 0 || targetH <= 0) return false
+            AppLogger.w("检测到截屏画面通道异常（$reason），正在尝试安全重建 ImageReader 表面...")
+            val ok = rebuildImageReaderSurfaceLocked(targetW, targetH, targetDpi, reason)
+            if (ok) {
+                AppLogger.i("ImageReader 表面已安全重建（${targetW}x${targetH}）")
             }
+            return ok
         }
     }
 
@@ -203,20 +243,58 @@ class ScreenCaptureEngine(private val context: Context) {
         diffThreshold: Float = 3.0f,
         excludeRects: List<Rect> = emptyList(),
         force: Boolean = false
+    ): CaptureResult = try {
+        withTimeout(CAPTURE_HARD_TIMEOUT_MS) {
+            captureAndCheckInternal(
+                maxWidth = maxWidth,
+                jpegQuality = jpegQuality,
+                diffThreshold = diffThreshold,
+                excludeRects = excludeRects,
+                force = force
+            )
+        }
+    } catch (e: TimeoutCancellationException) {
+        AppLogger.w("截屏获取画面超过 ${CAPTURE_HARD_TIMEOUT_MS / 1000}s 硬超时，已安全中止并尝试重建 ImageReader")
+        trySafeRebuildImageReader("acquireLatestImage 等待超时")
+        throw IllegalStateException("截屏等待超时（>${CAPTURE_HARD_TIMEOUT_MS / 1000}s），已尝试重建画面通道，请稍后重试。", e)
+    }
+
+    private suspend fun captureAndCheckInternal(
+        maxWidth: Int,
+        jpegQuality: Int,
+        diffThreshold: Float,
+        excludeRects: List<Rect>,
+        force: Boolean
     ): CaptureResult = withContext(Dispatchers.Default) {
         if (!isActive()) {
             throw IllegalStateException("尚未开启屏幕共享授权，请先授权录屏后再试。")
         }
 
         val startNs = System.nanoTime()
-        var freshBitmap = acquireLatestBitmapOrNull()
+        var acquireOutcome = withContext(Dispatchers.IO) { acquireLatestBitmap() }
+        if (acquireOutcome.hadError && isActive()) {
+            trySafeRebuildImageReader(acquireOutcome.errorMessage.ifBlank { "acquireLatestImage 异常" })
+            acquireOutcome = withContext(Dispatchers.IO) { acquireLatestBitmap() }
+        }
+        var freshBitmap = acquireOutcome.bitmap
 
-        // Wait briefly for the very first VirtualDisplay frame after authorization
+        // Wait briefly for a VirtualDisplay frame when no cached frame exists (fresh start / after rebuild / screen wake)
         if (freshBitmap == null && !hasCachedBitmap()) {
-            val deadline = System.currentTimeMillis() + FIRST_FRAME_WAIT_MAX_MS
-            while (freshBitmap == null && isActive() && System.currentTimeMillis() < deadline) {
+            var rebuiltOnce = acquireOutcome.hadError
+            val rebuildAt = System.currentTimeMillis() + FIRST_FRAME_WAIT_BEFORE_REBUILD_MS
+            while (freshBitmap == null && isActive()) {
                 delay(FIRST_FRAME_POLL_MS)
-                freshBitmap = acquireLatestBitmapOrNull()
+                val poll = withContext(Dispatchers.IO) { acquireLatestBitmap() }
+                freshBitmap = poll.bitmap
+                if (freshBitmap != null) break
+
+                if (poll.hadError && !rebuiltOnce) {
+                    rebuiltOnce = true
+                    trySafeRebuildImageReader(poll.errorMessage.ifBlank { "轮询帧画面异常" })
+                } else if (!rebuiltOnce && System.currentTimeMillis() >= rebuildAt) {
+                    rebuiltOnce = true
+                    trySafeRebuildImageReader("长时间未收到 VirtualDisplay 帧画面")
+                }
             }
         }
 
@@ -337,14 +415,35 @@ class ScreenCaptureEngine(private val context: Context) {
         lastRawBitmap != null && lastRawBitmap?.isRecycled == false
     }
 
-    private fun acquireLatestBitmapOrNull(): Bitmap? {
+    private data class AcquireOutcome(
+        val bitmap: Bitmap?,
+        val hadError: Boolean = false,
+        val errorMessage: String = ""
+    )
+
+    private fun acquireLatestBitmap(): AcquireOutcome {
+        var acquireError: String? = null
         val image: Image = synchronized(lock) {
-            val reader = imageReader ?: return null
-            runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+            val reader = imageReader ?: return AcquireOutcome(null)
+            try {
+                reader.acquireLatestImage() ?: return AcquireOutcome(null)
+            } catch (e: Exception) {
+                acquireError = e.localizedMessage ?: e.javaClass.simpleName
+                return@synchronized null
+            }
+        } ?: return if (acquireError != null) {
+            AppLogger.w("ImageReader.acquireLatestImage() 抛出异常：$acquireError")
+            AcquireOutcome(null, hadError = true, errorMessage = acquireError.orEmpty())
+        } else {
+            AcquireOutcome(null)
         }
 
         return try {
-            imageToBitmap(image)
+            AcquireOutcome(imageToBitmap(image))
+        } catch (e: Exception) {
+            val msg = e.localizedMessage ?: e.javaClass.simpleName
+            AppLogger.w("转换屏幕帧 Bitmap 失败：$msg")
+            AcquireOutcome(null, hadError = true, errorMessage = msg)
         } finally {
             runCatching { image.close() }
         }
@@ -361,8 +460,9 @@ class ScreenCaptureEngine(private val context: Context) {
         val rowStride = plane.rowStride
         if (pixelStride <= 0 || rowStride <= 0) return null
 
-        val rowPadding = rowStride - pixelStride * width
+        val rowPadding = (rowStride - pixelStride * width).coerceAtLeast(0)
         val paddedWidth = width + rowPadding / pixelStride
+        if (paddedWidth <= 0) return null
 
         val paddedBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
         buffer.rewind()

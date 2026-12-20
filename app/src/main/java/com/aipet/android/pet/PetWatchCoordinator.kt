@@ -18,12 +18,15 @@ import com.aipet.android.monitor.TokenUsage
 import com.aipet.android.tts.TtsManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import java.util.Locale
 import kotlin.coroutines.resume
 
@@ -49,6 +52,10 @@ class PetWatchCoordinator(
 
     companion object {
         const val SUSPEND_REASON_SCREEN_OFF = "screen_off"
+        const val WATCHDOG_TIMEOUT_MS = 180_000L
+        const val SPEAK_HARD_TIMEOUT_MS = 180_000L
+        const val BUSY_TIP_DURATION_MS = 1_500L
+        const val BUSY_TIP_MESSAGE = "桌宠正在思考或说话中，请稍后再试~"
     }
 
     interface OverlayDelegate {
@@ -56,6 +63,7 @@ class PetWatchCoordinator(
         fun isPetVisible(): Boolean
         fun onPetMoodChanged(mood: String) // "idle" | "think" | "talk" | "happy" | "tease" | "shock"
         fun showBubbleText(text: String)
+        fun showTransientTip(text: String, durationMs: Long = BUSY_TIP_DURATION_MS)
         fun scheduleBubbleAutoHide()
         fun fadeOutBubbleNow()
         fun onWatchStateUpdated()
@@ -75,7 +83,12 @@ class PetWatchCoordinator(
 
     private var autoWatchEnabled: Boolean = false
     private var autoWatchBeforeHide: Boolean? = null
+    @Volatile
     private var isBusy: Boolean = false
+    @Volatile
+    private var busyStartedAtMs: Long = 0L
+    private var activeTaskToken: Long = 0L
+    private var taskSeq: Long = 0L
     private var currentTaskIsAutoWatch: Boolean = false
     private var consecutiveAutoErrors: Int = 0
     private var circuitBreakerTripped: Boolean = false
@@ -86,6 +99,7 @@ class PetWatchCoordinator(
 
     private var timerJob: Job? = null
     private var activeTaskJob: Job? = null
+    private var watchdogJob: Job? = null
     private var visionTestJob: Job? = null
     private var pendingVisionDraft: BrainSettings? = null
 
@@ -131,6 +145,75 @@ class PetWatchCoordinator(
 
     fun isAutoWatchEnabled(): Boolean = autoWatchEnabled
 
+    fun isBusy(): Boolean = isBusy
+
+    /**
+     * 看门狗自愈检查：若忙碌锁残留但任务协程已失活，或持续忙碌超过 180s 硬上限，
+     * 立即强制取消旧任务、释放音视频资源、重置 isBusy=false 与桌宠状态 idle，并打醒目 WARN 日志。
+     */
+    private fun checkAndHealStuckBusyState(triggerContext: String): Boolean {
+        if (!isBusy) return false
+        val job = activeTaskJob
+        val now = System.currentTimeMillis()
+        val elapsedMs = if (busyStartedAtMs > 0L) (now - busyStartedAtMs).coerceAtLeast(0L) else 0L
+
+        val stuckReason = when {
+            job == null || !job.isActive -> "忙碌锁残留但任务协程已结束（isActive=${job?.isActive}）"
+            busyStartedAtMs > 0L && elapsedMs >= WATCHDOG_TIMEOUT_MS ->
+                "任务持续忙碌已达 ${String.format(Locale.US, "%.1f", elapsedMs / 1000.0)}s（超过 ${WATCHDOG_TIMEOUT_MS / 1000}s 硬上限）"
+            else -> null
+        } ?: return false
+
+        AppLogger.w("⚠️ [看门狗自愈] 在「$triggerContext」检测到忙碌锁卡死：$stuckReason；正在强制取消旧任务、释放音视频资源并重置状态为 idle")
+        forceReleaseBusyState(resetMood = true)
+        syncUiState()
+        return true
+    }
+
+    private fun startWatchdog(taskToken: Long) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            delay(WATCHDOG_TIMEOUT_MS)
+            if (isBusy && activeTaskToken == taskToken) {
+                if (checkAndHealStuckBusyState("后台看门狗超时检查")) {
+                    if (!maybeDispatchNextChat()) {
+                        syncUiState()
+                        scheduleNextTick()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun forceReleaseBusyState(resetMood: Boolean = true) {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        activeTaskToken = ++taskSeq
+        val oldJob = activeTaskJob
+        activeTaskJob = null
+        oldJob?.cancel()
+        runCatching { ttsManager.stopSpeaking() }
+        isBusy = false
+        busyStartedAtMs = 0L
+        currentTaskIsAutoWatch = false
+        runtimeState.setSpeaking(false)
+        if (resetMood) {
+            delegate?.onPetMoodChanged("idle")
+        }
+    }
+
+    fun cancelActiveTaskForUser(reason: String = "用户手动打断当前任务") {
+        if (!isBusy && activeTaskJob == null) {
+            runtimeState.postNotice("当前没有进行中的任务")
+            return
+        }
+        forceReleaseBusyState(resetMood = true)
+        AppLogger.i("$reason，已强制取消旧任务并重置为待机")
+        runtimeState.postNotice("已打断当前任务，桌宠已恢复待机~")
+        syncUiState()
+        scheduleNextTick()
+    }
+
     fun setSuspendReason(reason: String, active: Boolean) {
         if (active) {
             suspendReasons.add(reason)
@@ -151,12 +234,9 @@ class PetWatchCoordinator(
         val newlyAdded = suspendReasons.add(SUSPEND_REASON_SCREEN_OFF)
         cancelTimer()
         if (isBusy && currentTaskIsAutoWatch) {
-            activeTaskJob?.cancel()
-            activeTaskJob = null
-            ttsManager.stopSpeaking()
-            isBusy = false
-            currentTaskIsAutoWatch = false
-            delegate?.onPetMoodChanged("idle")
+            forceReleaseBusyState(resetMood = true)
+        } else {
+            checkAndHealStuckBusyState("熄屏状态检查")
         }
         if (newlyAdded && autoWatchEnabled) {
             AppLogger.i("屏幕已熄灭，自动看屏已暂停（亮屏解锁后自动恢复）")
@@ -185,12 +265,8 @@ class PetWatchCoordinator(
             autoWatchEnabled = false
             cancelTimer()
         }
-        activeTaskJob?.cancel()
-        activeTaskJob = null
-        ttsManager.stopSpeaking()
-        isBusy = false
-        currentTaskIsAutoWatch = false
-        AppLogger.i("悬浮小人已隐藏进通知栏，当前播报与自动看屏已暂停")
+        forceReleaseBusyState(resetMood = true)
+        AppLogger.i("悬浮小人已隐藏进通知栏，当前任务、播报与自动看屏已强制停止")
         syncUiState()
     }
 
@@ -213,11 +289,7 @@ class PetWatchCoordinator(
         autoWatchEnabled = false
         autoWatchBeforeHide = null
         cancelTimer()
-        activeTaskJob?.cancel()
-        activeTaskJob = null
-        ttsManager.stopSpeaking()
-        isBusy = false
-        currentTaskIsAutoWatch = false
+        forceReleaseBusyState(resetMood = true)
         runtimeState.setScreenCapturePermission(false)
         AppLogger.w("系统屏幕共享已停止，自动看屏已安全关闭")
         runtimeState.postNotice("系统屏幕共享已停止，自动看屏已安全关闭。")
@@ -252,15 +324,10 @@ class PetWatchCoordinator(
             autoWatchEnabled = false
             circuitBreakerTripped = false
             cancelTimer()
-            if (isBusy) {
-                activeTaskJob?.cancel()
-                activeTaskJob = null
-                ttsManager.stopSpeaking()
-                isBusy = false
-                currentTaskIsAutoWatch = false
-                delegate?.onPetMoodChanged("idle")
+            if (isBusy || activeTaskJob != null) {
+                forceReleaseBusyState(resetMood = true)
             }
-            AppLogger.i("已暂停自动看屏")
+            AppLogger.i("已暂停自动看屏并取消当前进行中的任务")
             runtimeState.postNotice("已暂停自动看屏")
         }
         syncUiState()
@@ -269,14 +336,24 @@ class PetWatchCoordinator(
     fun triggerManualRoast() {
         if (!screenCaptureEngine.isActive()) {
             runtimeState.postNotice("尚未获取屏幕共享授权，无法看屏吐槽。")
+            delegate?.showTransientTip("请先授权屏幕共享再双击哦~", BUSY_TIP_DURATION_MS)
             return
         }
         if (latestBrainSettings.apiKey.isBlank()) {
             runtimeState.postNotice("请先在「大脑」页面填写 API Key。")
+            delegate?.showTransientTip("请先填写大脑 API Key~", BUSY_TIP_DURATION_MS)
             return
         }
+        checkAndHealStuckBusyState("双击/手动看屏")
         if (isBusy) {
-            runtimeState.postNotice("桌宠正在思考或说话中，请稍候再试~")
+            val elapsedSec = if (busyStartedAtMs > 0L) {
+                (System.currentTimeMillis() - busyStartedAtMs).coerceAtLeast(0L) / 1000.0
+            } else {
+                0.0
+            }
+            AppLogger.i("双击看屏触发忙碌拦截（当前已忙碌 ${String.format(Locale.US, "%.1f", elapsedSec)}s）：$BUSY_TIP_MESSAGE")
+            delegate?.showTransientTip(BUSY_TIP_MESSAGE, BUSY_TIP_DURATION_MS)
+            runtimeState.postNotice(BUSY_TIP_MESSAGE)
             return
         }
         startRoastCycle(force = true)
@@ -291,6 +368,7 @@ class PetWatchCoordinator(
         }
         val canAttach = attachScreenshot && screenCaptureEngine.isActive()
         cancelTimer()
+        checkAndHealStuckBusyState("主动对话")
 
         AppLogger.chat("用户${if (canAttach) "（附带截屏）" else "（纯文本）"}：$clean")
         if (isBusy) {
@@ -381,6 +459,16 @@ class PetWatchCoordinator(
                 runtimeState.updateVisionTest(
                     VisionTestUiState(isRunning = false, summary = summary, isError = false)
                 )
+            } catch (e: TimeoutCancellationException) {
+                val msg = e.localizedMessage ?: "测试识图超时"
+                AppLogger.e("测试识图超时：$msg")
+                runtimeState.updateVisionTest(
+                    VisionTestUiState(
+                        isRunning = false,
+                        summary = "测试识图超时：$msg",
+                        isError = true
+                    )
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -399,17 +487,13 @@ class PetWatchCoordinator(
 
     fun stopAllAndReset(keepMemory: Boolean = false) {
         cancelTimer()
-        activeTaskJob?.cancel()
-        activeTaskJob = null
         visionTestJob?.cancel()
         visionTestJob = null
-        ttsManager.stopSpeaking()
+        forceReleaseBusyState(resetMood = true)
         pendingChats.clear()
         suspendReasons.clear()
         autoWatchEnabled = false
         autoWatchBeforeHide = null
-        isBusy = false
-        currentTaskIsAutoWatch = false
         consecutiveAutoErrors = 0
         circuitBreakerTripped = false
         if (!keepMemory) {
@@ -421,6 +505,7 @@ class PetWatchCoordinator(
     // ---------------------- Core Pipeline Implementations ----------------------
 
     private fun startRoastCycle(force: Boolean) {
+        checkAndHealStuckBusyState(if (force) "启动手动看屏" else "启动自动看屏")
         if (isBusy) return
         val isAuto = !force
 
@@ -433,10 +518,14 @@ class PetWatchCoordinator(
         }
 
         cancelTimer()
+        val myToken = ++taskSeq
+        activeTaskToken = myToken
         isBusy = true
+        busyStartedAtMs = System.currentTimeMillis()
         currentTaskIsAutoWatch = isAuto
+        startWatchdog(myToken)
 
-        activeTaskJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var completedSuccessfully = false
             var failedErrorMsg: String? = null
 
@@ -515,9 +604,18 @@ class PetWatchCoordinator(
 
                 appendMemory(MemoryEntry(kind = "watch", assistantText = result.text))
                 completedSuccessfully = true
+            } catch (e: TimeoutCancellationException) {
+                failedErrorMsg = e.localizedMessage ?: "任务等待超时"
+                AppLogger.e("${if (force) "手动看屏" else "自动看屏"}超时：$failedErrorMsg")
+                if (!isAuto) {
+                    val shortMsg = failedErrorMsg.lines().firstOrNull().orEmpty().take(90)
+                    runtimeState.postNotice("看屏吐槽超时：$shortMsg")
+                    delegate?.showBubbleText("呜哇，刚刚思考超时啦：$shortMsg")
+                    delegate?.scheduleBubbleAutoHide()
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 failedErrorMsg = e.localizedMessage ?: e.javaClass.simpleName
                 AppLogger.e("${if (force) "手动看屏" else "自动看屏"}失败：$failedErrorMsg")
                 if (!isAuto) {
@@ -527,31 +625,45 @@ class PetWatchCoordinator(
                     delegate?.scheduleBubbleAutoHide()
                 }
             } finally {
-                isBusy = false
-                currentTaskIsAutoWatch = false
-                delegate?.onPetMoodChanged("idle")
+                if (activeTaskToken == myToken) {
+                    watchdogJob?.cancel()
+                    watchdogJob = null
+                    activeTaskJob = null
+                    isBusy = false
+                    busyStartedAtMs = 0L
+                    currentTaskIsAutoWatch = false
+                    runtimeState.setSpeaking(false)
+                    delegate?.onPetMoodChanged("idle")
 
-                if (completedSuccessfully) {
-                    consecutiveAutoErrors = 0
-                } else if (failedErrorMsg != null && isAuto && autoWatchEnabled) {
-                    handleAutoWatchError(failedErrorMsg)
-                }
+                    if (completedSuccessfully) {
+                        consecutiveAutoErrors = 0
+                    } else if (failedErrorMsg != null && isAuto && autoWatchEnabled) {
+                        handleAutoWatchError(failedErrorMsg)
+                    }
 
-                if (!maybeDispatchNextChat()) {
-                    syncUiState()
-                    scheduleNextTick()
+                    if (!maybeDispatchNextChat()) {
+                        syncUiState()
+                        scheduleNextTick()
+                    }
                 }
             }
         }
+        activeTaskJob = job
+        job.start()
     }
 
     private fun startChatCycle(chat: QueuedChat) {
+        checkAndHealStuckBusyState("启动主动对话")
         if (isBusy) return
         cancelTimer()
+        val myToken = ++taskSeq
+        activeTaskToken = myToken
         isBusy = true
+        busyStartedAtMs = System.currentTimeMillis()
         currentTaskIsAutoWatch = false
+        startWatchdog(myToken)
 
-        activeTaskJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val cfg = settingsRepository.getSnapshot().brain
                 latestBrainSettings = cfg
@@ -610,9 +722,16 @@ class PetWatchCoordinator(
                     )
                 )
                 consecutiveAutoErrors = 0
+            } catch (e: TimeoutCancellationException) {
+                val msg = e.localizedMessage ?: "对话等待超时"
+                val shortMsg = msg.lines().firstOrNull().orEmpty().take(90)
+                AppLogger.e("主动对话超时：$msg")
+                runtimeState.postNotice("主动对话超时：$shortMsg")
+                delegate?.showBubbleText("回复超时啦：$shortMsg")
+                delegate?.scheduleBubbleAutoHide()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 val msg = e.localizedMessage ?: e.javaClass.simpleName
                 val shortMsg = msg.lines().firstOrNull().orEmpty().take(90)
                 AppLogger.e("主动对话失败：$msg")
@@ -620,15 +739,24 @@ class PetWatchCoordinator(
                 delegate?.showBubbleText("回复出错啦：$shortMsg")
                 delegate?.scheduleBubbleAutoHide()
             } finally {
-                isBusy = false
-                currentTaskIsAutoWatch = false
-                delegate?.onPetMoodChanged("idle")
-                if (!maybeDispatchNextChat()) {
-                    syncUiState()
-                    scheduleNextTick()
+                if (activeTaskToken == myToken) {
+                    watchdogJob?.cancel()
+                    watchdogJob = null
+                    activeTaskJob = null
+                    isBusy = false
+                    busyStartedAtMs = 0L
+                    currentTaskIsAutoWatch = false
+                    runtimeState.setSpeaking(false)
+                    delegate?.onPetMoodChanged("idle")
+                    if (!maybeDispatchNextChat()) {
+                        syncUiState()
+                        scheduleNextTick()
+                    }
                 }
             }
         }
+        activeTaskJob = job
+        job.start()
     }
 
     private suspend fun speakResultAndWait(result: BrainResult) {
@@ -671,34 +799,40 @@ class PetWatchCoordinator(
         }
 
         try {
-            suspendCancellableCoroutine { cont ->
-                cont.invokeOnCancellation {
-                    ttsManager.stopSpeaking()
-                }
-                ttsManager.speak(
-                    text = text,
-                    emotion = result.emotion,
-                    voiceConfigOverride = voiceCfg,
-                    onStart = {
-                        runtimeState.setLastBubbleText(text)
-                        runtimeState.setSpeaking(true)
-                        delegate?.onPetMoodChanged(result.action)
-                        delegate?.showBubbleText(text)
-                        syncUiState(
-                            overridePhase = WatchPhase.SPEAKING,
-                            customDetail = "语音播报中..."
-                        )
-                    },
-                    onComplete = {
-                        if (cont.isActive) {
-                            cont.resume(Unit)
-                        }
-                    },
-                    onError = { errMsg ->
-                        runtimeState.postNotice("语音合成异常（已降级展示气泡）：${errMsg.take(70)}")
+            withTimeout(SPEAK_HARD_TIMEOUT_MS) {
+                suspendCancellableCoroutine { cont ->
+                    cont.invokeOnCancellation {
+                        ttsManager.stopSpeaking()
                     }
-                )
+                    ttsManager.speak(
+                        text = text,
+                        emotion = result.emotion,
+                        voiceConfigOverride = voiceCfg,
+                        onStart = {
+                            runtimeState.setLastBubbleText(text)
+                            runtimeState.setSpeaking(true)
+                            delegate?.onPetMoodChanged(result.action)
+                            delegate?.showBubbleText(text)
+                            syncUiState(
+                                overridePhase = WatchPhase.SPEAKING,
+                                customDetail = "语音播报中..."
+                            )
+                        },
+                        onComplete = {
+                            if (cont.isActive) {
+                                cont.resume(Unit)
+                            }
+                        },
+                        onError = { errMsg ->
+                            runtimeState.postNotice("语音合成异常（已降级展示气泡）：${errMsg.take(70)}")
+                        }
+                    )
+                }
             }
+        } catch (_: TimeoutCancellationException) {
+            AppLogger.w("语音播报等待超过 ${SPEAK_HARD_TIMEOUT_MS / 1000}s 兜底硬超时，强制停止播放并释放忙碌锁")
+            ttsManager.stopSpeaking()
+            runtimeState.postNotice("语音播报超时，已自动恢复待机")
         } finally {
             runtimeState.setSpeaking(false)
             delegate?.onPetMoodChanged("idle")
@@ -753,6 +887,9 @@ class PetWatchCoordinator(
 
     private fun scheduleNextTick() {
         cancelTimer()
+        if (isBusy) {
+            checkAndHealStuckBusyState("定时调度检查")
+        }
         if (!autoWatchEnabled ||
             !screenCaptureEngine.isActive() ||
             suspendReasons.isNotEmpty() ||
@@ -764,6 +901,7 @@ class PetWatchCoordinator(
         val intervalMs = latestBrainSettings.intervalSec.coerceIn(5, 120) * 1000L
         timerJob = scope.launch {
             delay(intervalMs)
+            checkAndHealStuckBusyState("定时器到期检查")
             if (autoWatchEnabled && suspendReasons.isEmpty() && !isBusy && pendingChats.isEmpty()) {
                 if (isScreenInteractiveAndUnlocked()) {
                     startRoastCycle(force = false)

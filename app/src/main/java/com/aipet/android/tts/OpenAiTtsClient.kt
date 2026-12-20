@@ -7,6 +7,9 @@ import com.aipet.android.network.OpenAiEndpointKind
 import com.aipet.android.network.UrlUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -57,6 +60,7 @@ class OpenAiTtsClient(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(135, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
@@ -99,11 +103,13 @@ class OpenAiTtsClient(
         val cleanSpeed = config.speed.coerceIn(0.5f, 2.0f)
         val resolvedInstructions = resolveInstructions(config.instructionsTemplate, emotion)
 
-        val effectiveReadTimeout = config.readTimeoutSec.coerceAtLeast(120L)
+        val effectiveReadTimeout = config.readTimeoutSec.coerceIn(30L, 120L)
+        val effectiveCallTimeout = (effectiveReadTimeout + 15L).coerceAtMost(135L)
         val client = baseHttpClient.newBuilder()
             .connectTimeout(20L, TimeUnit.SECONDS)
             .readTimeout(effectiveReadTimeout, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
+            .callTimeout(effectiveCallTimeout, TimeUnit.SECONDS)
             .build()
 
         val payload = JSONObject().apply {
@@ -132,79 +138,90 @@ class OpenAiTtsClient(
             }
 
             val call = client.newCall(reqBuilder.build())
-            val response = call.awaitResponse()
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { call.cancel() }
+                }
+            }
+            try {
+                val response = call.awaitResponse()
 
-            response.use { resp ->
-                if ((resp.code == 400 || resp.code == 422) && payload.has("instructions") && attempt == 0) {
-                    val errSnippet = runCatching { resp.body?.string().orEmpty().trim().take(200) }.getOrDefault("")
-                    payload.remove("instructions")
-                    droppedInstructions = true
-                    AppLogger.w(
-                        "OpenAI TTS 接口返回 HTTP ${resp.code}，已自动去掉 instructions 参数重试一次" +
-                            if (errSnippet.isNotEmpty()) "（原因：$errSnippet）" else ""
+                response.use { resp ->
+                    if ((resp.code == 400 || resp.code == 422) && payload.has("instructions") && attempt == 0) {
+                        val errSnippet = runCatching { resp.body?.string().orEmpty().trim().take(200) }.getOrDefault("")
+                        payload.remove("instructions")
+                        droppedInstructions = true
+                        AppLogger.w(
+                            "OpenAI TTS 接口返回 HTTP ${resp.code}，已自动去掉 instructions 参数重试一次" +
+                                if (errSnippet.isNotEmpty()) "（原因：$errSnippet）" else ""
+                        )
+                        return@use
+                    }
+
+                    if (!resp.isSuccessful) {
+                        val errText = runCatching { resp.body?.string().orEmpty().trim().take(320) }.getOrDefault("")
+                        throw RuntimeException(
+                            "OpenAI TTS 合成失败（HTTP ${resp.code}）[${ep.finalEndpoint}]：${errText.ifBlank { resp.message }}"
+                        )
+                    }
+
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+                    val body = resp.body ?: throw RuntimeException("OpenAI TTS 返回了空响应体")
+
+                    if ("application/json" in contentType || "text/html" in contentType) {
+                        val errPreview = runCatching { body.string().trim().take(240) }.getOrDefault("")
+                        throw RuntimeException("OpenAI TTS 返回了非音频内容（$contentType）：$errPreview")
+                    }
+
+                    val ext = when {
+                        "mpeg" in contentType || "mp3" in contentType -> "mp3"
+                        "wav" in contentType -> "wav"
+                        else -> cleanFormat
+                    }
+                    val tempFile = File(
+                        context.cacheDir,
+                        "$TEMP_FILE_PREFIX${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$ext"
                     )
-                    return@use
-                }
 
-                if (!resp.isSuccessful) {
-                    val errText = runCatching { resp.body?.string().orEmpty().trim().take(320) }.getOrDefault("")
-                    throw RuntimeException(
-                        "OpenAI TTS 合成失败（HTTP ${resp.code}）[${ep.finalEndpoint}]：${errText.ifBlank { resp.message }}"
-                    )
-                }
-
-                val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
-                val body = resp.body ?: throw RuntimeException("OpenAI TTS 返回了空响应体")
-
-                if ("application/json" in contentType || "text/html" in contentType) {
-                    val errPreview = runCatching { body.string().trim().take(240) }.getOrDefault("")
-                    throw RuntimeException("OpenAI TTS 返回了非音频内容（$contentType）：$errPreview")
-                }
-
-                val ext = when {
-                    "mpeg" in contentType || "mp3" in contentType -> "mp3"
-                    "wav" in contentType -> "wav"
-                    else -> cleanFormat
-                }
-                val tempFile = File(
-                    context.cacheDir,
-                    "$TEMP_FILE_PREFIX${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$ext"
-                )
-
-                try {
-                    var written = 0L
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buffer = ByteArray(8192)
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                output.write(buffer, 0, read)
-                                written += read
+                    try {
+                        var written = 0L
+                        val jobContext = currentCoroutineContext()
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    jobContext.ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    output.write(buffer, 0, read)
+                                    written += read
+                                }
+                                output.flush()
                             }
-                            output.flush()
                         }
-                    }
 
-                    if (written <= 0L) {
+                        if (written <= 0L) {
+                            tempFile.delete()
+                            throw RuntimeException("OpenAI TTS 返回了 0 字节空音频文件")
+                        }
+
+                        val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                        return@withContext OpenAiTtsSynthesisResult(
+                            audioFile = tempFile,
+                            elapsedSec = elapsedSec,
+                            byteSize = written,
+                            droppedInstructionsOnRetry = droppedInstructions
+                        )
+                    } catch (e: CancellationException) {
                         tempFile.delete()
-                        throw RuntimeException("OpenAI TTS 返回了 0 字节空音频文件")
+                        throw e
+                    } catch (e: Exception) {
+                        tempFile.delete()
+                        throw e
                     }
-
-                    val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
-                    return@withContext OpenAiTtsSynthesisResult(
-                        audioFile = tempFile,
-                        elapsedSec = elapsedSec,
-                        byteSize = written,
-                        droppedInstructionsOnRetry = droppedInstructions
-                    )
-                } catch (e: CancellationException) {
-                    tempFile.delete()
-                    throw e
-                } catch (e: Exception) {
-                    tempFile.delete()
-                    throw e
                 }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
 

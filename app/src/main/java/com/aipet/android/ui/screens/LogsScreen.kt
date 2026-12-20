@@ -3,8 +3,14 @@ package com.aipet.android.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,11 +28,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Token
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -41,11 +49,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,6 +79,7 @@ import com.aipet.android.ui.theme.StatusGreen
 import com.aipet.android.ui.theme.StatusGreenDark
 import com.aipet.android.ui.theme.StatusRed
 import com.aipet.android.ui.theme.StatusRedDark
+import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -83,7 +95,10 @@ fun LogsScreen(
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var onlyWarnError by rememberSaveable { mutableStateOf(false) }
+    var autoScrollEnabled by rememberSaveable { mutableStateOf(true) }
+    var followPausedByScroll by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -100,15 +115,88 @@ fun LogsScreen(
             logs
         }
     }
+    val lastLogId = filteredLogs.lastOrNull()?.id
 
     val listState = rememberLazyListState()
-    LaunchedEffect(filteredLogs.size) {
-        if (filteredLogs.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val nearBottom = lastVisible >= (filteredLogs.size - 6).coerceAtLeast(0)
-            if (nearBottom || filteredLogs.size <= 15) {
-                listState.scrollToItem(filteredLogs.lastIndex)
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
+    val scrollGuard = remember {
+        object {
+            var programmatic = false
+            var userInteracted = false
+            var hasDoneInitialScroll = false
+            var prevFilter = onlyWarnError
+        }
+    }
+
+    // Track user drag/fling upward so incoming logs never yank the user back down —
+    // even while the「自动滚动」switch stays ON (matches Windows edition behavior).
+    LaunchedEffect(isDragged) {
+        if (isDragged) {
+            scrollGuard.userInteracted = true
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(listState.isScrollInProgress, listState.canScrollForward, scrollGuard.userInteracted)
+        }.collect { (scrolling, canForward, userInteracted) ->
+            if (!scrollGuard.programmatic && userInteracted && canForward) {
+                followPausedByScroll = true
             }
+            if (!scrolling && !canForward) {
+                followPausedByScroll = false
+            }
+            if (!scrolling) {
+                scrollGuard.userInteracted = false
+            }
+        }
+    }
+
+    // Scroll to the latest log on first entry, filter switch, or when new logs arrive while following.
+    LaunchedEffect(lastLogId, onlyWarnError, autoScrollEnabled) {
+        if (filteredLogs.isEmpty()) return@LaunchedEffect
+        val filterChanged = scrollGuard.prevFilter != onlyWarnError
+        scrollGuard.prevFilter = onlyWarnError
+
+        if (filterChanged) {
+            followPausedByScroll = false
+        }
+
+        val targetIndex = filteredLogs.lastIndex
+        val shouldJumpInstant = !scrollGuard.hasDoneInitialScroll || filterChanged
+        if (shouldJumpInstant) {
+            scrollGuard.hasDoneInitialScroll = true
+            if (autoScrollEnabled || filterChanged) {
+                scrollGuard.programmatic = true
+                try {
+                    listState.scrollToItem(targetIndex)
+                } finally {
+                    scrollGuard.programmatic = false
+                }
+            }
+            return@LaunchedEffect
+        }
+
+        if (autoScrollEnabled && !followPausedByScroll) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val gap = (targetIndex - lastVisible).coerceAtLeast(0)
+            scrollGuard.programmatic = true
+            try {
+                if (gap <= 25) {
+                    listState.animateScrollToItem(targetIndex)
+                } else {
+                    listState.scrollToItem(targetIndex)
+                }
+            } finally {
+                scrollGuard.programmatic = false
+            }
+        }
+    }
+
+    val showJumpToBottom by remember(filteredLogs.size) {
+        derivedStateOf {
+            filteredLogs.isNotEmpty() && (
+                followPausedByScroll || (!autoScrollEnabled && listState.canScrollForward)
+            )
         }
     }
 
@@ -220,7 +308,66 @@ fun LogsScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val isFollowingActive = autoScrollEnabled && !followPausedByScroll
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = when {
+                                isFollowingActive -> MaterialTheme.colorScheme.primaryContainer
+                                autoScrollEnabled -> MaterialTheme.colorScheme.secondaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    isFollowingActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                    autoScrollEnabled -> MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                    else -> MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    val next = !autoScrollEnabled
+                                    autoScrollEnabled = next
+                                    if (next) {
+                                        followPausedByScroll = false
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VerticalAlignBottom,
+                                    contentDescription = null,
+                                    tint = if (autoScrollEnabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (autoScrollEnabled) "自动滚动" else "滚动已关",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (autoScrollEnabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
                         IconButton(
                             onClick = {
                                 val text = onExportLogsText(onlyWarnError)
@@ -232,27 +379,28 @@ fun LogsScreen(
                                     onShowMessage("已复制 ${filteredLogs.size} 条日志到剪贴板")
                                 }
                             },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentCopy,
                                 contentDescription = "复制全部",
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                         IconButton(
                             onClick = {
                                 onClearLogs()
+                                followPausedByScroll = false
                                 onShowMessage("已清空内存日志")
                             },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteSweep,
                                 contentDescription = "清空日志",
                                 tint = redColor,
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -301,14 +449,65 @@ fun LogsScreen(
                             )
                         }
                     } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            items(filteredLogs, key = { it.id }) { entry ->
-                                LogLineRow(entry = entry, isDarkTheme = isDarkTheme)
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                items(filteredLogs, key = { it.id }) { entry ->
+                                    LogLineRow(entry = entry, isDarkTheme = isDarkTheme)
+                                }
+                            }
+
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showJumpToBottom,
+                                enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 10.dp, bottom = 10.dp)
+                            ) {
+                                Surface(
+                                    onClick = {
+                                        autoScrollEnabled = true
+                                        followPausedByScroll = false
+                                        coroutineScope.launch {
+                                            if (filteredLogs.isNotEmpty()) {
+                                                scrollGuard.programmatic = true
+                                                try {
+                                                    listState.scrollToItem(filteredLogs.lastIndex)
+                                                } finally {
+                                                    scrollGuard.programmatic = false
+                                                }
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    shadowElevation = 4.dp
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowDownward,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "最新",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

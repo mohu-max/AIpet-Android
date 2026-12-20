@@ -37,6 +37,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -111,6 +112,11 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private var bubbleView: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
 
+    private var tipView: TextView? = null
+    private var tipParams: WindowManager.LayoutParams? = null
+
+    private var simpleSpeakSeq = 0L
+
     private var isPetVisible = true
     private var isDarkTheme = false
     private var isTtsEnabled = true
@@ -145,6 +151,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private var lastTapUpTime = 0L
     private var pendingSingleTapRunnable: Runnable? = null
     private var pendingBubbleHideRunnable: Runnable? = null
+    private var pendingTipHideRunnable: Runnable? = null
 
     private val density: Float
         get() = resources.displayMetrics.density
@@ -514,6 +521,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         isPetVisible = false
         hideQuickMenu()
         hideBubbleImmediate()
+        hideTipImmediate()
         petView?.visibility = View.GONE
         app.watchCoordinator.onPetHidden()
         app.petRuntimeState.setPetVisible(false)
@@ -573,6 +581,10 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     override fun showBubbleText(text: String) {
         showBubble(text)
+    }
+
+    override fun showTransientTip(text: String, durationMs: Long) {
+        showTipOverlay(text, durationMs)
     }
 
     override fun scheduleBubbleAutoHide() {
@@ -985,7 +997,12 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         }
 
         val isAutoWatching = app.watchCoordinator.isAutoWatchEnabled()
-        val pauseOrResumeLabel = if (isAutoWatching) "⏸️ 暂停看屏" else "▶️ 开启看屏"
+        val isBusyNow = app.watchCoordinator.isBusy()
+        val pauseOrResumeLabel = when {
+            isAutoWatching -> "⏸️ 暂停看屏"
+            isBusyNow -> "⏹️ 停止思考/说话"
+            else -> "▶️ 开启看屏"
+        }
         val voiceToggleLabel = if (isTtsEnabled) "🔊 语音" else "🔇 仅气泡"
 
         val items = listOf(
@@ -998,12 +1015,19 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 triggerImmediateRoastFlow()
             },
             pauseOrResumeLabel to {
-                if (isAutoWatching) {
-                    app.watchCoordinator.setAutoWatch(false)
-                    hideQuickMenu()
-                } else {
-                    hideQuickMenu()
-                    app.petRuntimeState.requestAutoWatchToggle(this, true)
+                when {
+                    isAutoWatching -> {
+                        app.watchCoordinator.setAutoWatch(false)
+                        hideQuickMenu()
+                    }
+                    isBusyNow -> {
+                        app.watchCoordinator.cancelActiveTaskForUser("胶囊菜单手动停止任务")
+                        hideQuickMenu()
+                    }
+                    else -> {
+                        hideQuickMenu()
+                        app.petRuntimeState.requestAutoWatchToggle(this, true)
+                    }
                 }
             },
             voiceToggleLabel to {
@@ -1151,24 +1175,23 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val effectiveTtsEnabled = voiceOverride?.ttsEnabled ?: isTtsEnabled
         val effectiveIsOpenAi = (voiceOverride?.backend == TtsBackend.OPENAI) ||
             (voiceOverride == null && isOpenAiTtsBackend)
+        val mySpeakToken = ++simpleSpeakSeq
 
         cancelPendingBubbleHide()
-        // Show bouncing • • • thinking/synthesizing indicator while waiting for remote OpenAI TTS
-        if (effectiveTtsEnabled && effectiveIsOpenAi) {
-            petView?.setMood("think")
-        }
 
         app.ttsManager.speak(
             text = cleanText,
             emotion = emotion,
             voiceConfigOverride = voiceOverride,
             onStart = {
+                if (simpleSpeakSeq != mySpeakToken) return@speak
                 app.petRuntimeState.setLastBubbleText(cleanText)
                 showBubble(cleanText)
                 petView?.setMood("talk")
                 app.petRuntimeState.setSpeaking(effectiveTtsEnabled)
             },
             onComplete = {
+                if (simpleSpeakSeq != mySpeakToken) return@speak
                 petView?.setMood("idle")
                 app.petRuntimeState.setSpeaking(false)
                 if (effectiveTtsEnabled) {
@@ -1178,10 +1201,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 }
             },
             onError = { err ->
+                if (simpleSpeakSeq != mySpeakToken) return@speak
                 petView?.setMood("idle")
                 app.petRuntimeState.postNotice("语音测试异常（已降级冒泡）：${err.take(70)}")
             }
         )
+
+        // Show bouncing • • • thinking/synthesizing indicator while waiting for remote OpenAI TTS
+        if (effectiveTtsEnabled && effectiveIsOpenAi && app.ttsManager.state.value.isSynthesizing) {
+            petView?.setMood("think")
+        }
     }
 
     private fun showBubble(text: String) {
@@ -1337,6 +1366,147 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     }
 
     /**
+     * 在桌宠头顶（或当前台词气泡上方）弹出轻量短时提示气泡（默认 1.5s），
+     * 不覆盖正在阅读的台词气泡；若悬浮小人不可见则回退系统 Toast，保证在任何 App 外都有明确反馈。
+     */
+    private fun showTipOverlay(text: String, durationMs: Long) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (!isPetVisible || petParams == null) {
+            runCatching {
+                Toast.makeText(applicationContext, clean, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        cancelPendingTipHide()
+
+        val view = tipView ?: TextView(this).also { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            tv.setPadding(dp(12), dp(7), dp(12), dp(7))
+            tv.elevation = dp(7).toFloat()
+            tv.setTextColor(Color.WHITE)
+            tv.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(999).toFloat()
+                setColor(Color.parseColor("#E61E293B"))
+                setStroke(dp(1), Color.parseColor("#806366F1"))
+            }
+        }
+
+        view.text = clean
+        view.animate().cancel()
+
+        val safe = getSafeScreenBounds()
+        val maxTipW = minOf(dp(260), (safe.width() - dp(20)).coerceAtLeast(dp(120)))
+        view.maxWidth = maxTipW
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(maxTipW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dp(80), View.MeasureSpec.AT_MOST)
+        )
+        val tw = view.measuredWidth.coerceAtMost(maxTipW)
+        val th = view.measuredHeight
+        val gap = dp(6)
+
+        val pParams = petParams ?: return
+        val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
+            ?: (pParams.height * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+
+        val bView = bubbleView
+        val bParams = bubbleParams
+        val hasVisibleBubble = bView != null && bParams != null && bView.visibility == View.VISIBLE
+        val anchorCenterX = if (hasVisibleBubble) {
+            bParams!!.x + maxOf(bView!!.width, bView.measuredWidth) / 2
+        } else {
+            pParams.x + pParams.width / 2
+        }.coerceIn(safe.left, safe.right)
+
+        val tx = (anchorCenterX - tw / 2).coerceIn(safe.left, (safe.right - tw).coerceAtLeast(safe.left))
+        val desiredAboveY = if (hasVisibleBubble) {
+            bParams!!.y - th - gap
+        } else {
+            (pParams.y + (topInset * 0.55f).roundToInt()) - th - gap
+        }
+        val belowPetY = pParams.y + pParams.height + gap
+        val ty = when {
+            desiredAboveY >= safe.top -> desiredAboveY
+            belowPetY + th <= safe.bottom -> belowPetY
+            else -> safe.top + dp(8)
+        }.coerceIn(safe.top, (safe.bottom - th).coerceAtLeast(safe.top))
+
+        var attachedOk = true
+        if (tipView == null) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = tx
+                y = ty
+            }
+            view.alpha = 0f
+            tipView = view
+            tipParams = params
+            try {
+                windowManager.addView(view, params)
+                view.animate().alpha(1f).setDuration(120L).start()
+            } catch (_: Exception) {
+                tipView = null
+                tipParams = null
+                attachedOk = false
+            }
+        } else {
+            val params = tipParams ?: return
+            params.x = tx
+            params.y = ty
+            view.alpha = 1f
+            safeUpdateViewLayout(view, params)
+        }
+
+        if (!attachedOk) {
+            runCatching {
+                Toast.makeText(applicationContext, clean, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val hideRunnable = Runnable {
+            pendingTipHideRunnable = null
+            val tv = tipView ?: return@Runnable
+            tv.animate()
+                .alpha(0f)
+                .setDuration(220L)
+                .withEndAction {
+                    if (tipView === tv) {
+                        hideTipImmediate()
+                    }
+                }
+                .start()
+        }
+        pendingTipHideRunnable = hideRunnable
+        mainHandler.postDelayed(hideRunnable, durationMs.coerceIn(800L, 4000L))
+    }
+
+    private fun cancelPendingTipHide() {
+        pendingTipHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingTipHideRunnable = null
+    }
+
+    private fun hideTipImmediate() {
+        cancelPendingTipHide()
+        val view = tipView ?: return
+        view.animate().cancel()
+        tipView = null
+        tipParams = null
+        safeRemoveView(view)
+    }
+
+    /**
      * 放宽出界拖拽范围（配合 FLAG_LAYOUT_NO_LIMITS）：
      * - 左右与底部：最多允许小人可视身体藏出屏幕外 65%，强制保留 >= 35% 且 >= 40dp 在屏内，绝不拖丢；
      * - 顶部：保持克制（仅允许透明特效区及极小部分头顶探入状态栏），避免与系统下拉通知栏手势冲突。
@@ -1428,10 +1598,12 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private fun cancelPendingCallbacks() {
         cancelPendingSingleTap()
         cancelPendingBubbleHide()
+        cancelPendingTipHide()
     }
 
     private fun removeAllOverlays() {
         hideQuickMenu()
+        hideTipImmediate()
         hideBubbleImmediate()
         petView?.let { safeRemoveView(it) }
         petView = null

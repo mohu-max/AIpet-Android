@@ -8,14 +8,24 @@ import com.aipet.android.monitor.TokenUsage
 import com.aipet.android.network.OpenAiEndpointKind
 import com.aipet.android.network.UrlUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class BrainResult(
     val text: String,
@@ -35,6 +45,7 @@ class BrainClient(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
@@ -428,10 +439,13 @@ class BrainClient(
             timeoutSec.toLong().coerceAtLeast(75L)
         }
 
+        val effectiveCallTimeoutSec = (effectiveTimeoutSec + 25L).coerceIn(50L, 150L)
+
         val client = baseHttpClient.newBuilder()
             .connectTimeout(20L, TimeUnit.SECONDS)
             .readTimeout(effectiveTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
+            .callTimeout(effectiveCallTimeoutSec, TimeUnit.SECONDS)
             .build()
 
         val payload = JSONObject().apply {
@@ -451,6 +465,7 @@ class BrainClient(
         var responseJson: JSONObject? = null
 
         for (attempt in 0 until 3) {
+            currentCoroutineContext().ensureActive()
             val request = Request.Builder()
                 .url(ep.finalEndpoint)
                 .header("Authorization", "Bearer $cleanKey")
@@ -458,42 +473,52 @@ class BrainClient(
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            client.newCall(request).execute().use { resp ->
-                val respBody = resp.body?.string().orEmpty()
-                if (resp.code == 400) {
-                    val dropField = shouldDropOptionalParam(
-                        errText = respBody,
-                        hasThinking = payload.has("thinking"),
-                        hasEffort = payload.has("reasoning_effort")
-                    )
-                    if (dropField == "reasoning_effort") {
-                        payload.remove("reasoning_effort")
-                        val warn = "目标接口不支持 reasoning_effort 参数，已自动降级重试。"
-                        warnings.add(warn)
-                        AppLogger.w("VLM $warn")
-                        return@use
+            val call = client.newCall(request)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { call.cancel() }
+                }
+            }
+            try {
+                call.awaitResponse().use { resp ->
+                    val respBody = resp.body?.string().orEmpty()
+                    if (resp.code == 400) {
+                        val dropField = shouldDropOptionalParam(
+                            errText = respBody,
+                            hasThinking = payload.has("thinking"),
+                            hasEffort = payload.has("reasoning_effort")
+                        )
+                        if (dropField == "reasoning_effort") {
+                            payload.remove("reasoning_effort")
+                            val warn = "目标接口不支持 reasoning_effort 参数，已自动降级重试。"
+                            warnings.add(warn)
+                            AppLogger.w("VLM $warn")
+                            return@use
+                        }
+                        if (dropField == "thinking") {
+                            payload.remove("thinking")
+                            val warn = "目标接口不支持 thinking 参数，已自动降级重试。"
+                            warnings.add(warn)
+                            AppLogger.w("VLM $warn")
+                            return@use
+                        }
                     }
-                    if (dropField == "thinking") {
-                        payload.remove("thinking")
-                        val warn = "目标接口不支持 thinking 参数，已自动降级重试。"
-                        warnings.add(warn)
-                        AppLogger.w("VLM $warn")
-                        return@use
+
+                    if (!resp.isSuccessful) {
+                        val detail = respBody.trim().take(360)
+                        throw RuntimeException(
+                            "VLM 请求失败（HTTP ${resp.code}）[${ep.finalEndpoint}]：${detail.ifBlank { resp.message }}"
+                        )
+                    }
+
+                    responseJson = try {
+                        JSONObject(respBody)
+                    } catch (e: Exception) {
+                        throw RuntimeException("VLM 返回了非 JSON 响应：${e.localizedMessage}")
                     }
                 }
-
-                if (!resp.isSuccessful) {
-                    val detail = respBody.trim().take(360)
-                    throw RuntimeException(
-                        "VLM 请求失败（HTTP ${resp.code}）[${ep.finalEndpoint}]：${detail.ifBlank { resp.message }}"
-                    )
-                }
-
-                responseJson = try {
-                    JSONObject(respBody)
-                } catch (e: Exception) {
-                    throw RuntimeException("VLM 返回了非 JSON 响应：${e.localizedMessage}")
-                }
+            } finally {
+                cancelHandle?.dispose()
             }
             if (responseJson != null) break
         }
@@ -583,5 +608,26 @@ class BrainClient(
             }
         }
         return Triple(rawContent, finishReason, reasoningChars)
+    }
+
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { cancel() }
+        }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        })
     }
 }
