@@ -1,5 +1,7 @@
 package com.aipet.android.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -43,6 +45,8 @@ class PetEffectOverlay(context: Context) : View(context) {
 
     private var topInsetPx: Int = 0
     private var sideInsetPx: Int = 0
+
+    var onIdleReached: (() -> Unit)? = null
 
     // Reusable paints & paths to avoid per-frame allocations
     private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -97,6 +101,22 @@ class PetEffectOverlay(context: Context) : View(context) {
         }
     }
 
+    fun hasActiveEffect(): Boolean = activeMood != "idle" || effectAlpha > 0.01f
+
+    fun resetToIdleImmediate() {
+        activeMood = "idle"
+        renderingMood = "idle"
+        effectAlpha = 0f
+        entranceProgress = 1f
+        loopAnimator?.cancel()
+        alphaAnimator?.cancel()
+        entranceAnimator?.cancel()
+        loopAnimator = null
+        alphaAnimator = null
+        entranceAnimator = null
+        invalidate()
+    }
+
     fun setMood(mood: String) {
         val normalized = when (mood.lowercase()) {
             "think", "happy", "tease", "shock", "talk" -> mood.lowercase()
@@ -117,7 +137,11 @@ class PetEffectOverlay(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (activeMood != "idle") {
+            renderingMood = activeMood
             startLoopIfNeeded()
+            if (effectAlpha < 0.99f && alphaAnimator?.isRunning != true) {
+                triggerEntranceAndFadeIn()
+            }
         }
     }
 
@@ -172,18 +196,39 @@ class PetEffectOverlay(context: Context) : View(context) {
 
     private fun fadeOutAndStop() {
         alphaAnimator?.cancel()
+        if (effectAlpha <= 0.01f) {
+            effectAlpha = 0f
+            renderingMood = "idle"
+            loopAnimator?.cancel()
+            loopAnimator = null
+            invalidate()
+            onIdleReached?.invoke()
+            return
+        }
+        var wasCanceled = false
         alphaAnimator = ValueAnimator.ofFloat(effectAlpha, 0f).apply {
             duration = 230L
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 effectAlpha = it.animatedValue as Float
                 invalidate()
-                if (effectAlpha <= 0.01f && activeMood == "idle") {
-                    renderingMood = "idle"
-                    loopAnimator?.cancel()
-                    loopAnimator = null
-                }
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    wasCanceled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (!wasCanceled && activeMood == "idle") {
+                        effectAlpha = 0f
+                        renderingMood = "idle"
+                        loopAnimator?.cancel()
+                        loopAnimator = null
+                        invalidate()
+                        onIdleReached?.invoke()
+                    }
+                }
+            })
             start()
         }
     }

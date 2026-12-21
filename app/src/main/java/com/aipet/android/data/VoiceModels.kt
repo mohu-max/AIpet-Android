@@ -26,8 +26,8 @@ data class OpenAiTtsChannel(
         const val DEFAULT_BASE_URL = "https://api.openai.com"
         const val DEFAULT_MODEL = "gpt-4o-mini-tts"
         const val DEFAULT_VOICE = "alloy"
-        const val DEFAULT_FORMAT = "wav"
-        val VALID_FORMATS = listOf("wav", "mp3")
+        const val DEFAULT_FORMAT = "mp3"
+        val VALID_FORMATS = listOf("mp3", "wav")
     }
 }
 

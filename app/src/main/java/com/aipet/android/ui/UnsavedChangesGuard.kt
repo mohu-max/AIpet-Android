@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.StatusGreen
 import com.aipet.android.ui.theme.StatusGreenDark
 
@@ -52,6 +53,7 @@ fun DirtyStatusBadge(
     isDirty: Boolean,
     isDarkTheme: Boolean
 ) {
+    val s = LocalStrings.current
     val amberColor = if (isDarkTheme) Color(0xFFFBBF24) else Color(0xFFD97706)
     val greenColor = if (isDarkTheme) StatusGreenDark else StatusGreen
     val tint = if (isDirty) amberColor else greenColor
@@ -72,7 +74,7 @@ fun DirtyStatusBadge(
                 modifier = Modifier.size(if (isDirty) 8.dp else 13.dp)
             )
             Text(
-                text = if (isDirty) "未保存" else "已保存",
+                text = if (isDirty) s.unsavedBadge else s.savedBadge,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = tint
@@ -88,17 +90,18 @@ fun UnsavedChangesDialog(
     onDiscardAndContinue: () -> Unit,
     onCancel: () -> Unit
 ) {
+    val s = LocalStrings.current
     AlertDialog(
         onDismissRequest = onCancel,
         title = {
             Text(
-                text = "存在未保存的修改",
+                text = s.unsavedDialogTitle,
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
             Text(
-                text = "「$sectionName」中有尚未保存的更改，切换前是否保存？"
+                text = s.unsavedDialogBodyFmt(sectionName)
             )
         },
         confirmButton = {
@@ -106,16 +109,16 @@ fun UnsavedChangesDialog(
                 onClick = onSaveAndContinue,
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("保存并切换", fontWeight = FontWeight.Bold)
+                Text(s.unsavedSaveAndSwitch, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = onDiscardAndContinue) {
-                    Text("放弃修改", color = MaterialTheme.colorScheme.error)
+                    Text(s.unsavedDiscard, color = MaterialTheme.colorScheme.error)
                 }
                 TextButton(onClick = onCancel) {
-                    Text("取消")
+                    Text(s.cancel)
                 }
             }
         }

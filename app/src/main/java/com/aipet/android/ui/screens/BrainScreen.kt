@@ -97,6 +97,7 @@ import com.aipet.android.ui.DirtyStatusBadge
 import com.aipet.android.ui.ModelFetchUiState
 import com.aipet.android.ui.UnsavedChangesDialog
 import com.aipet.android.ui.UnsavedGuardController
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.StatusGreen
 import com.aipet.android.ui.theme.StatusGreenDark
 import com.aipet.android.ui.theme.StatusRed
@@ -138,9 +139,10 @@ fun BrainScreen(
     onSaveFormatTemplate: (String) -> Unit,
     onResetFormatTemplate: () -> Unit
 ) {
+    val s = LocalStrings.current
     var subTab by rememberSaveable { mutableIntStateOf(0) }
     var pendingSubTab by remember { mutableStateOf<Int?>(null) }
-    val tabs = listOf("模型与看屏", "人设预设")
+    val tabs = listOf(s.brainSubTabModel, s.brainSubTabPersona)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -252,6 +254,7 @@ private fun ModelAndWatchSubTab(
     onClearMemory: () -> Unit,
     onTestVision: (BrainSettings) -> Unit
 ) {
+    val s = LocalStrings.current
     // Draft form state synced when active channel switches or saves
     var baseUrl by remember(brainSettings.activeChannelName, brainSettings.baseUrl) {
         mutableStateOf(brainSettings.baseUrl)
@@ -297,7 +300,7 @@ private fun ModelAndWatchSubTab(
     }
 
     SideEffect {
-        unsavedGuard.sectionName = "大脑 API 配置"
+        unsavedGuard.sectionName = s.brainApiGuardName
         unsavedGuard.isDirtyProvider = { isDirty }
         unsavedGuard.saveAction = { onSaved ->
             onSaveChannel(
@@ -325,8 +328,8 @@ private fun ModelAndWatchSubTab(
     var showModelPickerDialog by remember { mutableStateOf(false) }
     var pendingChannelSwitch by remember { mutableStateOf<String?>(null) }
 
-    val endpointPreview = remember(baseUrl) {
-        UrlUtils.formatEndpointPreview(baseUrl, OpenAiEndpointKind.CHAT)
+    val endpointPreview = remember(baseUrl, s) {
+        UrlUtils.formatEndpointPreview(baseUrl, OpenAiEndpointKind.CHAT, s)
     }
     val endpointValid = remember(baseUrl) {
         UrlUtils.normalizeOpenAiUrl(baseUrl, OpenAiEndpointKind.CHAT).valid
@@ -366,7 +369,7 @@ private fun ModelAndWatchSubTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "API 渠道管理",
+                            text = s.apiChannelTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -381,7 +384,7 @@ private fun ModelAndWatchSubTab(
                             value = brainSettings.activeChannelName,
                             onValueChange = {},
                             readOnly = true,
-                            label = { Text("当前渠道（共 ${brainSettings.channels.size} 套）") },
+                            label = { Text(s.currentChannelCountFmt(brainSettings.channels.size)) },
                             trailingIcon = {
                                 ExposedDropdownMenuDefaults.TrailingIcon(expanded = channelMenuExpanded)
                             },
@@ -408,7 +411,7 @@ private fun ModelAndWatchSubTab(
                                                 }
                                             )
                                             Text(
-                                                text = "${ch.model.ifBlank { "未设模型" }} · ${ch.baseUrl}",
+                                                text = "${ch.model.ifBlank { s.noModelSet }} · ${ch.baseUrl}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -471,7 +474,7 @@ private fun ModelAndWatchSubTab(
                         ) {
                             Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text(if (isDirty) "保存修改" else "保存当前", fontWeight = if (isDirty) FontWeight.Bold else FontWeight.Medium)
+                            Text(if (isDirty) s.saveChanges else s.saveCurrent, fontWeight = if (isDirty) FontWeight.Bold else FontWeight.Medium)
                         }
 
                         OutlinedButton(
@@ -481,7 +484,7 @@ private fun ModelAndWatchSubTab(
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("另存为")
+                            Text(s.saveAs)
                         }
 
                         OutlinedButton(
@@ -491,7 +494,7 @@ private fun ModelAndWatchSubTab(
                         ) {
                             Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("重命名")
+                            Text(s.rename)
                         }
 
                         if (brainSettings.channels.size > 1) {
@@ -507,7 +510,7 @@ private fun ModelAndWatchSubTab(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("删除", color = redColor)
+                                Text(s.delete, color = redColor)
                             }
                         }
                     }
@@ -532,7 +535,7 @@ private fun ModelAndWatchSubTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "多模态大模型配置",
+                            text = s.vlmConfigTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -546,8 +549,8 @@ private fun ModelAndWatchSubTab(
                         OutlinedTextField(
                             value = baseUrl,
                             onValueChange = { baseUrl = it },
-                            label = { Text("Base URL（支持智能补全，末尾加 # 直连）") },
-                            placeholder = { Text("例如 https://api.deepseek.com 或 .../api/v3") },
+                            label = { Text(s.brainBaseUrlLabel) },
+                            placeholder = { Text(s.brainBaseUrlPlaceholder) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp)
@@ -571,7 +574,7 @@ private fun ModelAndWatchSubTab(
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it },
-                        label = { Text("API Key") },
+                        label = { Text(s.apiKeyLabel) },
                         placeholder = { Text("sk-...") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
@@ -584,7 +587,7 @@ private fun ModelAndWatchSubTab(
                             IconButton(onClick = { showApiKey = !showApiKey }) {
                                 Icon(
                                     imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = if (showApiKey) "隐藏 Key" else "显示 Key"
+                                    contentDescription = if (showApiKey) s.hideKeyDesc else s.showKeyDesc
                                 )
                             }
                         },
@@ -596,8 +599,8 @@ private fun ModelAndWatchSubTab(
                         OutlinedTextField(
                             value = model,
                             onValueChange = { model = it },
-                            label = { Text("模型 ID（支持手动输入或搜索选取）") },
-                            placeholder = { Text("例如 deepseek-chat / qwen-vl-max / gpt-4o-mini") },
+                            label = { Text(s.modelIdLabel) },
+                            placeholder = { Text(s.modelIdPlaceholder) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp)
@@ -626,7 +629,7 @@ private fun ModelAndWatchSubTab(
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (modelFetchState.isFetching) "获取中..." else "获取模型")
+                                Text(if (modelFetchState.isFetching) s.fetching else s.fetchModels)
                             }
 
                             if (modelFetchState.models.isNotEmpty()) {
@@ -640,7 +643,7 @@ private fun ModelAndWatchSubTab(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(5.dp))
-                                    Text("选择模型 (${modelFetchState.models.size})")
+                                    Text(s.selectModelCountFmt(modelFetchState.models.size))
                                 }
                             }
                         }
@@ -660,7 +663,7 @@ private fun ModelAndWatchSubTab(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("随机度 Temperature", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(s.temperatureLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
                                 text = String.format(Locale.US, "%.2f", temperature),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -685,17 +688,13 @@ private fun ModelAndWatchSubTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "关闭思考模式（适配 DeepSeek）",
+                                text = s.disableThinkingTitle,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (disableThinking) {
-                                    "请求附带 thinking=disabled，响应更快；不支持该字段的渠道遇 400 自动降级重试"
-                                } else {
-                                    "已开启深度思考：自动放开 max_tokens 并拉长超时至 75s+"
-                                },
+                                text = if (disableThinking) s.disableThinkingOnDesc else s.disableThinkingOffDesc,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -710,12 +709,12 @@ private fun ModelAndWatchSubTab(
                     AnimatedVisibility(visible = !disableThinking) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "思考强度（reasoning_effort）",
+                                text = s.reasoningEffortLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            val efforts = listOf("low" to "低 (low)", "medium" to "中 (medium)", "high" to "高 (high)")
+                            val efforts = listOf("low" to s.effortLow, "medium" to s.effortMedium, "high" to s.effortHigh)
                             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                                 efforts.forEachIndexed { idx, (key, label) ->
                                     SegmentedButton(
@@ -751,7 +750,7 @@ private fun ModelAndWatchSubTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "看屏循环与画面变化检测",
+                                text = s.watchLoopTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -762,12 +761,12 @@ private fun ModelAndWatchSubTab(
                                 String.format(Locale.US, "%.1f%%", brainSettings.diffThreshold)
                             }
                             val memSummary = if (brainSettings.unlimitedMemory) {
-                                "记忆 ${petState.memoryCount} 轮 (无限制)"
+                                s.memSummaryUnlimitedFmt(petState.memoryCount)
                             } else {
-                                "记忆 ${petState.memoryCount}/${brainSettings.memorySize} 轮"
+                                s.memSummaryLimitedFmt(petState.memoryCount, brainSettings.memorySize)
                             }
                             Text(
-                                text = "每 ${brainSettings.intervalSec}s · 阈值 $thresholdText · $memSummary",
+                                text = s.watchLoopSummaryFmt(brainSettings.intervalSec, thresholdText, memSummary),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Medium
@@ -775,7 +774,7 @@ private fun ModelAndWatchSubTab(
                         }
                         Icon(
                             imageVector = if (watchCardExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (watchCardExpanded) "收起" else "展开",
+                            contentDescription = if (watchCardExpanded) s.collapseDesc else s.expandDesc,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -791,8 +790,8 @@ private fun ModelAndWatchSubTab(
 
                             // Watch Interval
                             SliderSettingRow(
-                                label = "看屏检测间隔",
-                                valueLabel = "${brainSettings.intervalSec} 秒",
+                                label = s.watchIntervalLabel,
+                                valueLabel = s.secondsFmt(brainSettings.intervalSec),
                                 value = brainSettings.intervalSec.toFloat(),
                                 valueRange = 5f..120f,
                                 onValueChange = { onUpdateWatchSettings(it.roundToInt(), null, null, null, null) }
@@ -800,7 +799,7 @@ private fun ModelAndWatchSubTab(
 
                             // Compress Width
                             SliderSettingRow(
-                                label = "截图压缩最大宽度（纯内存处理）",
+                                label = s.compressWidthLabel,
                                 valueLabel = "${brainSettings.maxWidth} px",
                                 value = brainSettings.maxWidth.toFloat(),
                                 valueRange = 360f..1280f,
@@ -812,7 +811,7 @@ private fun ModelAndWatchSubTab(
 
                             // Diff Threshold
                             SliderSettingRow(
-                                label = "画面变化触发阈值（自动忽略小人与气泡）",
+                                label = s.diffThresholdLabel,
                                 valueLabel = String.format(Locale.US, "%.1f%%", brainSettings.diffThreshold),
                                 value = brainSettings.diffThreshold,
                                 valueRange = 0.5f..20f,
@@ -832,16 +831,16 @@ private fun ModelAndWatchSubTab(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "无限制记忆",
+                                        text = s.unlimitedMemoryTitle,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
                                         text = if (brainSettings.unlimitedMemory) {
-                                            "保留完整会话历史不截断（当前已记忆 ${petState.memoryCount} 轮）"
+                                            s.unlimitedMemoryOnDescFmt(petState.memoryCount)
                                         } else {
-                                            "按下方指定轮数截断（当前 ${petState.memoryCount}/${brainSettings.memorySize} 轮）"
+                                            s.unlimitedMemoryOffDescFmt(petState.memoryCount, brainSettings.memorySize)
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -858,7 +857,7 @@ private fun ModelAndWatchSubTab(
 
                             if (brainSettings.unlimitedMemory) {
                                 Text(
-                                    text = "提示：历史记录越长，单次请求消耗的 Token 越多，可随时点击「清空记忆」重置",
+                                    text = s.unlimitedMemoryTip,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -879,7 +878,7 @@ private fun ModelAndWatchSubTab(
                                         contentPadding = PaddingValues(0.dp),
                                         modifier = Modifier.size(44.dp)
                                     ) {
-                                        Icon(Icons.Rounded.Remove, contentDescription = "减少轮数", modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.Remove, contentDescription = s.decreaseRoundsDesc, modifier = Modifier.size(18.dp))
                                     }
 
                                     OutlinedTextField(
@@ -892,7 +891,7 @@ private fun ModelAndWatchSubTab(
                                                 onUpdateWatchSettings(null, null, null, parsed, null)
                                             }
                                         },
-                                        label = { Text("记忆轮数（0 = 不带记忆，无上限）") },
+                                        label = { Text(s.memoryRoundsLabel) },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -909,7 +908,7 @@ private fun ModelAndWatchSubTab(
                                         contentPadding = PaddingValues(0.dp),
                                         modifier = Modifier.size(44.dp)
                                     ) {
-                                        Icon(Icons.Rounded.Add, contentDescription = "增加轮数", modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.Add, contentDescription = s.increaseRoundsDesc, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -925,7 +924,7 @@ private fun ModelAndWatchSubTab(
                                 ) {
                                     Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("清空记忆")
+                                    Text(s.clearMemoryBtn)
                                 }
 
                                 Button(
@@ -944,7 +943,7 @@ private fun ModelAndWatchSubTab(
                                         Icon(Icons.Rounded.RemoveRedEye, contentDescription = null, modifier = Modifier.size(18.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (petState.visionTest.isRunning) "识图中..." else "测试识图")
+                                    Text(if (petState.visionTest.isRunning) s.testingVision else s.testVisionBtn)
                                 }
                             }
 
@@ -980,10 +979,10 @@ private fun ModelAndWatchSubTab(
     // Dialogs
     if (showSaveAsDialog) {
         TextInputDialog(
-            title = "另存为新渠道",
-            label = "新渠道名称",
+            title = s.saveAsNewChannelTitle,
+            label = s.newChannelNameLabel,
             initialValue = "",
-            confirmText = "保存",
+            confirmText = s.save,
             onDismiss = { showSaveAsDialog = false },
             onConfirm = { newName ->
                 showSaveAsDialog = false
@@ -995,7 +994,7 @@ private fun ModelAndWatchSubTab(
     val targetSwitchChannel = pendingChannelSwitch
     if (targetSwitchChannel != null) {
         UnsavedChangesDialog(
-            sectionName = "大脑渠道「${brainSettings.activeChannelName}」",
+            sectionName = s.brainChannelGuardFmt(brainSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingChannelSwitch = null
                 onSaveChannel(
@@ -1021,10 +1020,10 @@ private fun ModelAndWatchSubTab(
 
     if (showRenameDialog) {
         TextInputDialog(
-            title = "重命名渠道",
-            label = "新名称",
+            title = s.renameChannelTitle,
+            label = s.newNameLabel,
             initialValue = brainSettings.activeChannelName,
-            confirmText = "确定",
+            confirmText = s.confirm,
             onDismiss = { showRenameDialog = false },
             onConfirm = { newName ->
                 showRenameDialog = false
@@ -1036,18 +1035,18 @@ private fun ModelAndWatchSubTab(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("删除渠道") },
-            text = { Text("确定要删除渠道「${brainSettings.activeChannelName}」吗？") },
+            title = { Text(s.deleteChannelTitle) },
+            text = { Text(s.deleteChannelConfirmFmt(brainSettings.activeChannelName)) },
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
                     onDeleteChannel(brainSettings.activeChannelName)
                 }) {
-                    Text("删除", color = redColor)
+                    Text(s.delete, color = redColor)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+                TextButton(onClick = { showDeleteConfirm = false }) { Text(s.cancel) }
             }
         )
     }
@@ -1079,6 +1078,7 @@ private fun PersonaPresetsSubTab(
     onSaveFormatTemplate: (String) -> Unit,
     onResetFormatTemplate: () -> Unit
 ) {
+    val s = LocalStrings.current
     val activeName = brainSettings.activePresetName
     val savedPrompt = brainSettings.activePresetPrompt
 
@@ -1096,7 +1096,7 @@ private fun PersonaPresetsSubTab(
     }
 
     SideEffect {
-        unsavedGuard.sectionName = "人设「$activeName」"
+        unsavedGuard.sectionName = s.brainPersonaGuardFmt(activeName)
         unsavedGuard.isDirtyProvider = { isAnyDirty }
         unsavedGuard.saveAction = { onSaved ->
             if (isFormatDirty) {
@@ -1146,7 +1146,7 @@ private fun PersonaPresetsSubTab(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "人设预设库",
+                                text = s.personaLibraryTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -1179,7 +1179,7 @@ private fun PersonaPresetsSubTab(
                     OutlinedTextField(
                         value = promptDraft,
                         onValueChange = { promptDraft = it },
-                        label = { Text("当前人设提示词（System Prompt）") },
+                        label = { Text(s.personaPromptLabel) },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 6,
                         maxLines = 12,
@@ -1206,7 +1206,7 @@ private fun PersonaPresetsSubTab(
                         ) {
                             Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text(if (isPersonaDirty) "保存修改" else "保存人设", fontWeight = if (isPersonaDirty) FontWeight.Bold else FontWeight.Medium)
+                            Text(if (isPersonaDirty) s.saveChanges else s.savePersonaBtn, fontWeight = if (isPersonaDirty) FontWeight.Bold else FontWeight.Medium)
                         }
 
                         OutlinedButton(
@@ -1216,7 +1216,7 @@ private fun PersonaPresetsSubTab(
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("新建")
+                            Text(s.newBtn)
                         }
 
                         OutlinedButton(
@@ -1226,7 +1226,7 @@ private fun PersonaPresetsSubTab(
                         ) {
                             Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("重命名")
+                            Text(s.rename)
                         }
 
                         if (brainSettings.presets.size > 1) {
@@ -1242,7 +1242,7 @@ private fun PersonaPresetsSubTab(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("删除", color = MaterialTheme.colorScheme.error)
+                                Text(s.delete, color = MaterialTheme.colorScheme.error)
                             }
                         }
                     }
@@ -1268,16 +1268,16 @@ private fun PersonaPresetsSubTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "自动附加输出格式要求",
+                                text = s.autoAppendFormatTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = if (brainSettings.appendFormatPrompt) {
-                                    "已开启：若人设未写 JSON 要求，将自动拼接下方格式模板以解析台词、语气与动作"
+                                    s.autoAppendFormatOnDesc
                                 } else {
-                                    "已关闭：严格按人设原文发送，不附加任何隐藏 JSON 约束；纯文本回复将直接自然朗读"
+                                    s.autoAppendFormatOffDesc
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1300,7 +1300,7 @@ private fun PersonaPresetsSubTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (formatEditorExpanded) "收起自定义格式模板" else "展开编辑默认 JSON 格式模板",
+                            text = if (formatEditorExpanded) s.collapseFormatTemplate else s.expandFormatTemplate,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Medium
@@ -1317,7 +1317,7 @@ private fun PersonaPresetsSubTab(
                             OutlinedTextField(
                                 value = formatDraft,
                                 onValueChange = { formatDraft = it },
-                                label = { Text("自定义附加格式模板") },
+                                label = { Text(s.customFormatTemplateLabel) },
                                 modifier = Modifier.fillMaxWidth(),
                                 minLines = 3,
                                 maxLines = 7,
@@ -1333,7 +1333,7 @@ private fun PersonaPresetsSubTab(
                                 ) {
                                     Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(5.dp))
-                                    Text("保存模板")
+                                    Text(s.saveTemplateBtn)
                                 }
                                 OutlinedButton(
                                     onClick = onResetFormatTemplate,
@@ -1341,7 +1341,7 @@ private fun PersonaPresetsSubTab(
                                 ) {
                                     Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(5.dp))
-                                    Text("恢复默认")
+                                    Text(s.resetDefaultBtn)
                                 }
                             }
                         }
@@ -1353,10 +1353,10 @@ private fun PersonaPresetsSubTab(
 
     if (showNewPresetDialog) {
         TextInputDialog(
-            title = "新建人设预设",
-            label = "人设名称",
+            title = s.newPersonaDialogTitle,
+            label = s.personaNameLabel,
             initialValue = "",
-            confirmText = "创建",
+            confirmText = s.create,
             onDismiss = { showNewPresetDialog = false },
             onConfirm = { newName ->
                 showNewPresetDialog = false
@@ -1368,7 +1368,7 @@ private fun PersonaPresetsSubTab(
     val targetPreset = pendingPresetSwitch
     if (targetPreset != null) {
         UnsavedChangesDialog(
-            sectionName = "人设「$activeName」",
+            sectionName = s.brainPersonaGuardFmt(activeName),
             onSaveAndContinue = {
                 pendingPresetSwitch = null
                 onSavePreset(activeName, promptDraft) {
@@ -1386,10 +1386,10 @@ private fun PersonaPresetsSubTab(
 
     if (showRenamePresetDialog) {
         TextInputDialog(
-            title = "重命名人设",
-            label = "新名称",
+            title = s.renamePersonaDialogTitle,
+            label = s.newNameLabel,
             initialValue = activeName,
-            confirmText = "确定",
+            confirmText = s.confirm,
             onDismiss = { showRenamePresetDialog = false },
             onConfirm = { newName ->
                 showRenamePresetDialog = false
@@ -1401,18 +1401,18 @@ private fun PersonaPresetsSubTab(
     if (showDeletePresetConfirm) {
         AlertDialog(
             onDismissRequest = { showDeletePresetConfirm = false },
-            title = { Text("删除人设") },
-            text = { Text("确定要删除人设「$activeName」吗？") },
+            title = { Text(s.deletePersonaDialogTitle) },
+            text = { Text(s.deletePersonaConfirmFmt(activeName)) },
             confirmButton = {
                 TextButton(onClick = {
                     showDeletePresetConfirm = false
                     onDeletePreset(activeName)
                 }) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+                    Text(s.delete, color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeletePresetConfirm = false }) { Text("取消") }
+                TextButton(onClick = { showDeletePresetConfirm = false }) { Text(s.cancel) }
             }
         )
     }
@@ -1461,6 +1461,7 @@ private fun TextInputDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
+    val s = LocalStrings.current
     var text by remember(initialValue) { mutableStateOf(initialValue) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1484,7 +1485,7 @@ private fun TextInputDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
         }
     )
 }
@@ -1496,6 +1497,7 @@ private fun ModelSearchPickerDialog(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit
 ) {
+    val s = LocalStrings.current
     var query by remember { mutableStateOf("") }
     val filtered = remember(models, query) {
         val kw = query.trim().lowercase()
@@ -1512,7 +1514,7 @@ private fun ModelSearchPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择模型（共 ${filtered.size} 个）") },
+        title = { Text(s.chooseModelTitleFmt(filtered.size)) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1521,7 +1523,7 @@ private fun ModelSearchPickerDialog(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("输入关键词模糊搜索，如 vl / flash / 4o") },
+                    placeholder = { Text(s.searchModelPlaceholder) },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -1568,7 +1570,7 @@ private fun ModelSearchPickerDialog(
                     if (filtered.isEmpty()) {
                         item {
                             Text(
-                                text = "没有匹配的模型，也可关闭弹窗后手动输入模型 ID。",
+                                text = s.noMatchingModelHint,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(12.dp)
@@ -1579,7 +1581,7 @@ private fun ModelSearchPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(s.close) }
         }
     )
 }

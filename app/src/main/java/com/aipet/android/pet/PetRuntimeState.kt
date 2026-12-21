@@ -6,6 +6,7 @@ import androidx.core.content.ContextCompat
 import com.aipet.android.capture.ScreenCapturePermissionActivity
 import com.aipet.android.data.WatchPhase
 import com.aipet.android.overlay.FloatingPetService
+import com.aipet.android.ui.i18n.AppI18n
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,7 +58,7 @@ class PetRuntimeState {
                     hasScreenCapturePermission = false,
                     autoWatchEnabled = false,
                     watchPhase = WatchPhase.IDLE,
-                    watchStatusDetail = "悬浮桌宠未启动",
+                    watchStatusDetail = AppI18n.current.watchDetailIdleStopped,
                     isBusy = false,
                     consecutiveErrors = 0,
                     circuitBreakerTripped = false

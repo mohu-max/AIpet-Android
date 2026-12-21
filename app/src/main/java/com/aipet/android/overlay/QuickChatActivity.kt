@@ -38,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +54,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aipet.android.AiPetApplication
+import com.aipet.android.ui.i18n.AppI18n
+import com.aipet.android.ui.i18n.AppLanguage
+import com.aipet.android.ui.i18n.LocalAppLanguage
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.AiPetTheme
 
 /**
@@ -86,20 +91,28 @@ class QuickChatActivity : ComponentActivity() {
             )
             val runtimeState by app.petRuntimeState.state.collectAsStateWithLifecycle()
 
-            AiPetTheme(darkTheme = settings.isDarkTheme) {
-                QuickChatOverlayContent(
-                    hasScreenPermission = runtimeState.hasScreenCapturePermission,
-                    activePresetName = settings.brain.activePresetName,
-                    onDismiss = { finishCleanly() },
-                    onSend = { text, attachScreenshot ->
-                        app.petRuntimeState.requestUserChat(
-                            context = this,
-                            userText = text,
-                            attachScreenshot = attachScreenshot
-                        )
-                        finishCleanly()
-                    }
-                )
+            val appLanguage = AppLanguage.fromCode(settings.language)
+            val appStrings = AppI18n.stringsFor(appLanguage)
+
+            CompositionLocalProvider(
+                LocalAppLanguage provides appLanguage,
+                LocalStrings provides appStrings
+            ) {
+                AiPetTheme(darkTheme = settings.isDarkTheme) {
+                    QuickChatOverlayContent(
+                        hasScreenPermission = runtimeState.hasScreenCapturePermission,
+                        activePresetName = settings.brain.activePresetName,
+                        onDismiss = { finishCleanly() },
+                        onSend = { text, attachScreenshot ->
+                            app.petRuntimeState.requestUserChat(
+                                context = this,
+                                userText = text,
+                                attachScreenshot = attachScreenshot
+                            )
+                            finishCleanly()
+                        }
+                    )
+                }
             }
         }
     }
@@ -127,6 +140,7 @@ private fun QuickChatOverlayContent(
     onDismiss: () -> Unit,
     onSend: (String, Boolean) -> Unit
 ) {
+    val s = LocalStrings.current
     var inputText by remember { mutableStateOf("") }
     var attachScreenshot by remember(hasScreenPermission) {
         mutableStateOf(hasScreenPermission)
@@ -182,7 +196,7 @@ private fun QuickChatOverlayContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "💬 和桌宠聊一句",
+                            text = s.quickChatTitle,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -206,7 +220,7 @@ private fun QuickChatOverlayContent(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭",
+                            contentDescription = s.close,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -215,7 +229,7 @@ private fun QuickChatOverlayContent(
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("输入你想对桌宠说的话...") },
+                    placeholder = { Text(s.quickChatPlaceholder) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(focusRequester),
@@ -238,7 +252,9 @@ private fun QuickChatOverlayContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
-                        modifier = Modifier.clickable { attachScreenshot = !attachScreenshot },
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { attachScreenshot = !attachScreenshot },
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
@@ -247,16 +263,16 @@ private fun QuickChatOverlayContent(
                         )
                         Column {
                             Text(
-                                text = "附带当前屏幕截图",
+                                text = s.quickChatAttachScreen,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
                                 text = if (hasScreenPermission) {
-                                    "已授权录屏，发送后自动看屏回应"
+                                    s.quickChatAttachGrantedDesc
                                 } else {
-                                    "未授权录屏，取消勾选可纯文字速聊"
+                                    s.quickChatAttachMissingDesc
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -281,7 +297,7 @@ private fun QuickChatOverlayContent(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("发送", fontWeight = FontWeight.Bold)
+                        Text(s.quickChatSendBtn, fontWeight = FontWeight.Bold)
                     }
                 }
             }

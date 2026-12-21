@@ -7,11 +7,9 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.Animatable
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -21,7 +19,6 @@ import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
-import androidx.core.view.ViewCompat
 import coil.imageLoader
 import coil.request.Disposable
 import coil.request.ImageRequest
@@ -33,24 +30,20 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * 悬浮桌宠复合容器视图：
- * - 底层 `avatarBodyContainer`：按预留安全边距居中承载桌宠主体（内置 Q 版小人 / 静态 PNG / 动态 GIF·WebP）；
- * - 顶层 `effectOverlay`（`PetEffectOverlay`）：独立透明特效层，绝不拦截触摸，为所有立绘统一渲染：
- *   - `think`（大脑思考 / 语音合成）：头顶波浪跳动三小点点（• • •）；
- *   - `happy`（开心）：金色/亮色飘浮闪烁小星星 ✨ + 欢快微弹跳；
- *   - `tease`（调侃/搞怪）：右上角俏皮小音符 ♪ + 轻微歪头摆动；
- *   - `shock`（震惊）：右上角二次元红/橙色感叹号 ！+ 触发瞬间短促轻抖震颤；
- *   - `talk`（说话）：柔和节奏微弹跳 + 右侧克制微声波。
+ * 悬浮桌宠主体渲染视图（仅承载小人本体，100% 不透明；情绪小特效已拆分为独立按需显示的 `PetEffectOverlay` 穿透浮层）：
+ * - `avatarBodyContainer`：按最小安全边距居中承载桌宠主体（内置 Q 版小人 / 静态 PNG / 动态 GIF·WebP），
+ *   仅预留容纳 ±7° 轻摇晃、说话微弹跳与静态呼吸所需的紧致边距（无顶部常驻 21% 大空白区）；
  * - 触摸反馈（解耦通道，不与情绪动作冲突）：
  *   - 按下 / 拖动时无背景光圈，执行柔和 Q 弹的左右摇晃（-7° ↔ +7°）与轻微弹性缩放，松手弹性回正。
  */
 class PetAvatarView(context: Context) : FrameLayout(context) {
 
     companion object {
-        // Safe transparent margin ratios inside the 106dp x 108dp overlay window
-        const val TOP_EFFECT_MARGIN_RATIO = 0.21f
-        const val SIDE_EFFECT_MARGIN_RATIO = 0.12f
-        const val BOTTOM_EFFECT_MARGIN_RATIO = 0.04f
+        // Tight transparent margins inside the 92dp x 92dp opaque body window
+        // (~8dp top, ~6dp side, ~4dp bottom -> visible body stays ~80dp x 80dp)
+        const val TOP_BODY_MARGIN_RATIO = 8f / 92f
+        const val SIDE_BODY_MARGIN_RATIO = 6f / 92f
+        const val BOTTOM_BODY_MARGIN_RATIO = 4f / 92f
     }
 
     enum class TouchInteractionState {
@@ -69,7 +62,6 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
         adjustViewBounds = false
         visibility = View.GONE
     }
-    private val effectOverlay = PetEffectOverlay(context)
 
     private var currentSkin: PetSkinItem = PetSkinItem.BUILT_IN
     private var currentMood: String = "idle"
@@ -123,10 +115,6 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
             avatarBodyContainer,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
-        addView(
-            effectOverlay,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
     }
 
     fun getTopEffectInsetPx(): Int = topInsetPx
@@ -135,51 +123,13 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
 
     fun getBottomEffectInsetPx(): Int = bottomInsetPx
 
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        updateSystemGestureExclusion(right - left, bottom - top)
-    }
-
-    /**
-     * Android 10+ (API 29+) 侧滑返回防误触排除区：
-     * 仅将小人可视主体区域设为排除区，且高度严格限制 <= 190dp（规避系统 200dp 单侧硬上限）。
-     */
-    private fun updateSystemGestureExclusion(w: Int, h: Int) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        if (w <= 0 || h <= 0) return
-
-        val bodyLeft = sideInsetPx.coerceIn(0, w)
-        val bodyRight = (w - sideInsetPx).coerceIn(bodyLeft, w)
-        val bodyTop = topInsetPx.coerceIn(0, h)
-        val bodyBottom = (h - bottomInsetPx).coerceIn(bodyTop, h)
-        if (bodyRight <= bodyLeft || bodyBottom <= bodyTop) return
-
-        val maxExclHeightPx = (190f * resources.displayMetrics.density).roundToInt()
-        val bodyH = bodyBottom - bodyTop
-        val exclTop: Int
-        val exclBottom: Int
-        if (bodyH <= maxExclHeightPx) {
-            exclTop = bodyTop
-            exclBottom = bodyBottom
-        } else {
-            val centerY = (bodyTop + bodyBottom) / 2
-            exclTop = (centerY - maxExclHeightPx / 2).coerceAtLeast(bodyTop)
-            exclBottom = (exclTop + maxExclHeightPx).coerceAtMost(bodyBottom)
-        }
-
-        ViewCompat.setSystemGestureExclusionRects(
-            this,
-            listOf(Rect(bodyLeft, exclTop, bodyRight, exclBottom))
-        )
-    }
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
 
-        topInsetPx = (h * TOP_EFFECT_MARGIN_RATIO).roundToInt().coerceAtLeast(8)
-        sideInsetPx = (w * SIDE_EFFECT_MARGIN_RATIO).roundToInt().coerceAtLeast(6)
-        bottomInsetPx = (h * BOTTOM_EFFECT_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
+        topInsetPx = (h * TOP_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
+        sideInsetPx = (w * SIDE_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
+        bottomInsetPx = (h * BOTTOM_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
 
         val bodyLp = avatarBodyContainer.layoutParams as MarginLayoutParams
         if (bodyLp.leftMargin != sideInsetPx ||
@@ -195,13 +145,10 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
         val bodyH = (h - topInsetPx - bottomInsetPx).coerceAtLeast(1)
         avatarBodyContainer.pivotX = bodyW * 0.5f
         avatarBodyContainer.pivotY = bodyH * 0.62f
-
-        effectOverlay.setBodyInsets(topInset = topInsetPx, sideInset = sideInsetPx)
     }
 
     fun setDarkTheme(dark: Boolean) {
         defaultCanvasView.setDarkTheme(dark)
-        effectOverlay.setDarkTheme(dark)
     }
 
     fun setSkin(skin: PetSkinItem) {
@@ -279,13 +226,10 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
         val changed = currentMood != normalized
         currentMood = normalized
 
-        // 1. Update independent effect overlay (works on built-in, PNG, and GIF/WebP)
-        effectOverlay.setMood(normalized)
-
-        // 2. Update built-in canvas mouth & antenna orb
+        // 1. Update built-in canvas mouth & antenna orb
         defaultCanvasView.setMood(normalized)
 
-        // 3. Update uniform body motion channel
+        // 2. Update uniform body motion channel
         isSpeakingState = normalized in setOf("talk", "happy", "tease", "shock")
         if (changed) {
             updateMoodBodyMotion(normalized)

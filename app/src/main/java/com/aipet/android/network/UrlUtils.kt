@@ -229,16 +229,23 @@ object UrlUtils {
 
     fun formatEndpointPreview(
         rawUrl: String,
-        kind: OpenAiEndpointKind = OpenAiEndpointKind.CHAT
+        kind: OpenAiEndpointKind = OpenAiEndpointKind.CHAT,
+        strings: com.aipet.android.ui.i18n.AppStrings = com.aipet.android.ui.i18n.AppI18n.current
     ): String {
         val ep = normalizeOpenAiUrl(rawUrl, kind)
         if (!ep.valid) {
-            return "实际请求：${ep.note.ifBlank { "地址格式无效" }}"
+            val localizedNote = when (ep.note) {
+                "请输入 Base URL" -> strings.endpointEnterBaseUrl
+                "请输入有效的 URL（# 前不能为空）" -> strings.endpointEnterValidBeforeHash
+                "请以 http:// 或 https:// 开头" -> strings.endpointStartWithHttp
+                else -> ep.note.ifBlank { strings.endpointInvalid }
+            }
+            return "${strings.endpointPrefix}$localizedNote"
         }
         return if (ep.forceRaw) {
-            "实际请求：${ep.finalEndpoint}  （# 原样直连）"
+            "${strings.endpointPrefix}${ep.finalEndpoint}${strings.endpointRawSuffix}"
         } else {
-            "实际请求：${ep.finalEndpoint}"
+            "${strings.endpointPrefix}${ep.finalEndpoint}"
         }
     }
 

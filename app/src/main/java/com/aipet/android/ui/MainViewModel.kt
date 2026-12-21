@@ -14,10 +14,13 @@ import com.aipet.android.monitor.AppLogger
 import com.aipet.android.monitor.LogEntry
 import com.aipet.android.monitor.TokenStatsSnapshot
 import com.aipet.android.network.OpenAiEndpointKind
+import com.aipet.android.network.UpdateCheckOutcome
+import com.aipet.android.network.UpdateCheckState
 import com.aipet.android.network.UrlUtils
 import com.aipet.android.pet.PetUiRuntimeState
 import com.aipet.android.skin.PetSkinItem
 import com.aipet.android.tts.TtsUiState
+import com.aipet.android.ui.i18n.AppI18n
 import com.aipet.android.util.PermissionHelper
 import com.aipet.android.util.PermissionStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +55,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val watchCoordinator = app.watchCoordinator
     private val skinManager = app.skinManager
     private val tokenTracker = app.tokenTracker
+    private val updateChecker = app.updateChecker
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -64,6 +68,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val skins: StateFlow<List<PetSkinItem>> = skinManager.skins
     val tokenStats: StateFlow<TokenStatsSnapshot> = tokenTracker.stats
     val logs: StateFlow<List<LogEntry>> = AppLogger.logs
+    val updateState: StateFlow<UpdateCheckState> = updateChecker.state
 
     private val _permissions = MutableStateFlow(PermissionHelper.checkAll(application))
     val permissions: StateFlow<PermissionStatus> = _permissions.asStateFlow()
@@ -93,6 +98,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleLanguage() {
+        val nextLang = if (settings.value.language.equals("en", ignoreCase = true)) "zh" else "en"
+        AppI18n.updateLanguage(nextLang)
+        watchCoordinator.refreshLocalizedState()
+        viewModelScope.launch {
+            settingsRepository.setLanguage(nextLang)
+        }
+    }
+
+    fun checkForUpdateManual(onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            val result = updateChecker.checkForUpdate(isManual = true)
+            val s = AppI18n.current
+            when (result.outcome) {
+                UpdateCheckOutcome.UPDATE_AVAILABLE -> onMessage(s.updateManualFoundFmt(result.latestVersion))
+                UpdateCheckOutcome.UP_TO_DATE -> onMessage(s.updateManualUpToDate)
+                UpdateCheckOutcome.FAILED -> onMessage(s.updateManualFailed)
+                UpdateCheckOutcome.SKIPPED_BUSY -> Unit
+            }
+        }
+    }
+
     // ---------------- Floating Pet & Watch Controls ----------------
 
     fun startFloatingPet(context: Context): Boolean {
@@ -115,7 +142,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoWatch(context: Context, enable: Boolean) {
         if (enable && settings.value.brain.apiKey.isBlank()) {
-            petRuntimeState.postNotice("请先前往「大脑」页面填写并保存 API Key，再开启自动看屏。")
+            petRuntimeState.postNotice(AppI18n.current.noticeFillApiKeyForAuto)
             return
         }
         petRuntimeState.requestAutoWatchToggle(context, enable)
@@ -123,7 +150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerManualRoast(context: Context) {
         if (settings.value.brain.apiKey.isBlank()) {
-            petRuntimeState.postNotice("请先前往「大脑」页面填写并保存 API Key。")
+            petRuntimeState.postNotice(AppI18n.current.noticeFillApiKeyInBrain)
             return
         }
         petRuntimeState.requestManualRoast(context)
@@ -131,7 +158,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runTestVision(context: Context, draftBrain: BrainSettings) {
         if (draftBrain.apiKey.isBlank()) {
-            petRuntimeState.postNotice("请先在输入框填写 API Key 后再测试识图。")
+            petRuntimeState.postNotice(AppI18n.current.noticeFillApiKeyForVision)
             return
         }
         watchCoordinator.setPendingVisionDraft(draftBrain)
@@ -157,7 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val clean = channelName.trim()
         if (clean.isEmpty()) {
-            onResult("渠道名称不能为空")
+            onResult(AppI18n.current.noticeChannelNameEmpty)
             return
         }
         viewModelScope.launch {
@@ -171,7 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 reasoningEffort = reasoningEffort
             )
             AppLogger.i("已保存大脑渠道「$clean」（model=${model.trim()}）")
-            onResult("已保存渠道「$clean」")
+            onResult(AppI18n.current.noticeChannelSavedFmt(clean))
             onSaved?.invoke()
         }
     }
@@ -182,7 +209,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (ch != null) {
                 loadCachedBrainModelsForUrl(ch.baseUrl)
                 AppLogger.i("已切换大脑渠道 -> 「${ch.name}」")
-                onSwitched("已切换至渠道「${ch.name}」")
+                onSwitched(AppI18n.current.noticeChannelSwitchedFmt(ch.name))
             }
         }
     }
@@ -190,14 +217,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun renameBrainChannel(oldName: String, newName: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.renameBrainChannel(oldName, newName)
-            onResult(if (ok) "已重命名为「${newName.trim()}」" else "重命名失败（名称为空或已存在）")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticeRenamedFmt(newName.trim()) else s.noticeRenameFailed)
         }
     }
 
     fun deleteBrainChannel(channelName: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.deleteBrainChannel(channelName)
-            onResult(if (ok) "已删除渠道「$channelName」" else "至少保留一个渠道，无法删除")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticeChannelDeletedFmt(channelName) else s.noticeKeepAtLeastOneChannel)
         }
     }
 
@@ -209,7 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isFetching = false,
                     models = cached,
-                    statusMessage = "已加载缓存的 ${cached.size} 个模型",
+                    statusMessage = AppI18n.current.statusModelsCachedFmt(cached.size),
                     isError = false
                 )
             }
@@ -220,7 +249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_modelFetchState.value.isFetching) return
         viewModelScope.launch {
             _modelFetchState.update {
-                it.copy(isFetching = true, statusMessage = "正在拉取模型列表...", isError = false)
+                it.copy(isFetching = true, statusMessage = AppI18n.current.statusFetchingModels, isError = false)
             }
             try {
                 val res = UrlUtils.fetchOpenAiModels(
@@ -235,12 +264,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isFetching = false,
                         models = res.models,
-                        statusMessage = "已获取 ${res.models.size} 个可用模型",
+                        statusMessage = AppI18n.current.statusModelsFetchedFmt(res.models.size),
                         isError = false
                     )
                 }
             } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "拉取模型失败"
+                val msg = e.localizedMessage ?: AppI18n.current.statusFetchModelsFailed
                 AppLogger.e("拉取大脑模型失败：$msg")
                 _modelFetchState.update {
                     it.copy(
@@ -285,12 +314,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun savePreset(name: String, prompt: String, onResult: (String) -> Unit, onSaved: (() -> Unit)? = null) {
         val clean = name.trim()
         if (clean.isEmpty()) {
-            onResult("人设名称不能为空")
+            onResult(AppI18n.current.noticePresetNameEmpty)
             return
         }
         viewModelScope.launch {
             settingsRepository.savePreset(clean, prompt, setActive = true)
-            onResult("已保存人设「$clean」")
+            onResult(AppI18n.current.noticePresetSavedFmt(clean))
             onSaved?.invoke()
         }
     }
@@ -298,14 +327,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun renamePreset(oldName: String, newName: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.renamePreset(oldName, newName)
-            onResult(if (ok) "人设已重命名为「${newName.trim()}」" else "重命名失败（名称为空或已存在）")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticePresetRenamedFmt(newName.trim()) else s.noticeRenameFailed)
         }
     }
 
     fun deletePreset(name: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.deletePreset(name)
-            onResult(if (ok) "已删除人设「$name」" else "至少保留一套人设，无法删除")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticePresetDeletedFmt(name) else s.noticeKeepAtLeastOnePreset)
         }
     }
 
@@ -318,14 +349,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveFormatPromptText(text: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             settingsRepository.setFormatPromptText(text)
-            onResult("已保存自定义输出格式模板")
+            onResult(AppI18n.current.noticeFormatTemplateSaved)
         }
     }
 
     fun resetFormatPromptText(onResult: (String) -> Unit) {
         viewModelScope.launch {
             settingsRepository.resetFormatPromptText()
-            onResult("已恢复默认 JSON 输出格式模板")
+            onResult(AppI18n.current.noticeFormatTemplateReset)
         }
     }
 
@@ -411,7 +442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val clean = channelName.trim()
         if (clean.isEmpty()) {
-            onResult("语音渠道名称不能为空")
+            onResult(AppI18n.current.noticeVoiceChannelNameEmpty)
             return
         }
         viewModelScope.launch {
@@ -426,7 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 instructions = instructions
             )
             AppLogger.tts("已保存 OpenAI TTS 渠道「$clean」（model=${model.trim()}, voice=${voice.trim()}）")
-            onResult("已保存语音渠道「$clean」")
+            onResult(AppI18n.current.noticeVoiceChannelSavedFmt(clean))
             onSaved?.invoke()
         }
     }
@@ -437,7 +468,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (ch != null) {
                 loadCachedTtsMetaForUrl(ch.baseUrl)
                 AppLogger.tts("已切换 OpenAI TTS 渠道 -> 「${ch.name}」")
-                onSwitched("已切换至语音渠道「${ch.name}」")
+                onSwitched(AppI18n.current.noticeVoiceChannelSwitchedFmt(ch.name))
             }
         }
     }
@@ -445,26 +476,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun renameOpenAiTtsChannel(oldName: String, newName: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.renameOpenAiTtsChannel(oldName, newName)
-            onResult(if (ok) "语音渠道已重命名为「${newName.trim()}」" else "重命名失败（名称为空或已存在）")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticeVoiceChannelRenamedFmt(newName.trim()) else s.noticeRenameFailed)
         }
     }
 
     fun deleteOpenAiTtsChannel(channelName: String, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val ok = settingsRepository.deleteOpenAiTtsChannel(channelName)
-            onResult(if (ok) "已删除语音渠道「$channelName」" else "至少保留一个语音渠道，无法删除")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticeVoiceChannelDeletedFmt(channelName) else s.noticeKeepAtLeastOneVoiceChannel)
         }
     }
 
     private fun loadCachedTtsMetaForUrl(baseUrl: String) {
         val ep = UrlUtils.normalizeOpenAiUrl(baseUrl, OpenAiEndpointKind.TTS)
         if (!ep.valid) return
+        val s = AppI18n.current
         ttsModelsCache[ep.modelsUrl]?.let { cached ->
             _ttsModelFetchState.update {
                 it.copy(
                     isFetching = false,
                     models = cached,
-                    statusMessage = "已加载缓存的 ${cached.size} 个模型",
+                    statusMessage = s.statusModelsCachedFmt(cached.size),
                     isError = false
                 )
             }
@@ -474,7 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isFetching = false,
                     voices = cached,
-                    statusMessage = "已加载缓存的 ${cached.size} 个音色",
+                    statusMessage = s.statusVoicesCachedFmt(cached.size),
                     isError = false
                 )
             }
@@ -485,7 +519,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_ttsModelFetchState.value.isFetching) return
         viewModelScope.launch {
             _ttsModelFetchState.update {
-                it.copy(isFetching = true, statusMessage = "正在获取 TTS 模型列表...", isError = false)
+                it.copy(isFetching = true, statusMessage = AppI18n.current.statusFetchingTtsModels, isError = false)
             }
             try {
                 val res = UrlUtils.fetchOpenAiModels(
@@ -500,12 +534,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isFetching = false,
                         models = res.models,
-                        statusMessage = "已获取 ${res.models.size} 个模型（TTS/CosyVoice 模型已置顶）",
+                        statusMessage = AppI18n.current.statusTtsModelsFetchedFmt(res.models.size),
                         isError = false
                     )
                 }
             } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "拉取 TTS 模型失败"
+                val msg = e.localizedMessage ?: AppI18n.current.statusFetchTtsModelsFailed
                 AppLogger.e("拉取 TTS 模型失败：$msg")
                 _ttsModelFetchState.update {
                     it.copy(
@@ -522,7 +556,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_ttsVoiceFetchState.value.isFetching) return
         viewModelScope.launch {
             _ttsVoiceFetchState.update {
-                it.copy(isFetching = true, statusMessage = "正在多路径探测音色列表...", isError = false)
+                it.copy(isFetching = true, statusMessage = AppI18n.current.statusProbingVoices, isError = false)
             }
             try {
                 val res = UrlUtils.fetchOpenAiVoices(
@@ -534,9 +568,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (ep.valid) {
                     ttsVoicesCache[ep.sdkBaseUrl] = res.voices
                 }
+                val s = AppI18n.current
+                val localizedNote = if (res.usedFallback) {
+                    s.statusVoicesFallbackNote
+                } else {
+                    s.statusVoicesProbedFmt(res.voices.size)
+                }
                 if (res.usedFallback) {
                     AppLogger.tts("音色探测全部返回 404，已自动回退填入 OpenAI 通用音色（${res.voices.size} 个）")
-                    onFallbackHint(res.note)
+                    onFallbackHint(localizedNote)
                 } else {
                     AppLogger.tts("音色探测成功：${res.voices.size} 个 [${res.sourceUrl}]")
                 }
@@ -544,13 +584,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isFetching = false,
                         voices = res.voices,
-                        statusMessage = res.note,
+                        statusMessage = localizedNote,
                         isError = false,
                         usedFallback = res.usedFallback
                     )
                 }
             } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "探测音色失败"
+                val msg = e.localizedMessage ?: AppI18n.current.statusProbeVoicesFailed
                 AppLogger.e("探测 TTS 音色失败：$msg")
                 _ttsVoiceFetchState.update {
                     it.copy(
@@ -583,7 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emotion = emotion.trim(),
                 voiceConfigOverride = draftVoice,
                 onError = { err ->
-                    petRuntimeState.postNotice("语音测试异常：${err.take(70)}")
+                    petRuntimeState.postNotice(AppI18n.current.noticeTtsTestErrorFmt(err.take(70)))
                 }
             )
             false
@@ -602,13 +642,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importSkin(uri: Uri, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val result = skinManager.importSkin(uri)
+            val s = AppI18n.current
             result.onSuccess { item ->
                 settingsRepository.setActiveSkinId(item.id)
-                onResult("已导入并切换至「${item.displayName}」(${item.formatTag})")
+                onResult(s.noticeSkinImportedFmt(s.skinDisplayName(item), s.skinFormatTag(item)))
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: "导入立绘失败"
+                val msg = err.localizedMessage ?: "Error"
                 AppLogger.e("导入立绘失败：$msg")
-                onResult("导入失败：$msg")
+                onResult(s.noticeSkinImportFailedFmt(msg))
             }
         }
     }
@@ -620,7 +661,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (ok && wasActive) {
                 settingsRepository.setActiveSkinId(PetSkinItem.BUILT_IN_ID)
             }
-            onResult(if (ok) "已删除立绘「${skin.displayName}」" else "删除立绘失败")
+            val s = AppI18n.current
+            onResult(if (ok) s.noticeSkinDeletedFmt(s.skinDisplayName(skin)) else s.noticeSkinDeleteFailed)
         }
     }
 
@@ -635,7 +677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepository.resetPetPosition()
             petRuntimeState.resetPetPosition(context)
-            onResult("已将小人复位至默认舒适位置")
+            onResult(AppI18n.current.noticeResetPositionDone)
         }
     }
 

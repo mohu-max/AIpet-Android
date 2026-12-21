@@ -21,6 +21,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class AppSettings(
     val isDarkTheme: Boolean = false,
+    val language: String = "zh",
     val ttsEnginePackage: String = "",
     val ttsVoiceName: String = "",
     val ttsSpeechRate: Float = 1.0f,
@@ -43,6 +44,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         // Phase 1
         val IS_DARK_THEME = booleanPreferencesKey("is_dark_theme")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
         val TTS_ENGINE_PACKAGE = stringPreferencesKey("tts_engine_package")
         val TTS_VOICE_NAME = stringPreferencesKey("tts_voice_name")
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
@@ -190,6 +192,7 @@ class SettingsRepository(private val context: Context) {
 
         AppSettings(
             isDarkTheme = prefs[Keys.IS_DARK_THEME] ?: false,
+            language = if (prefs[Keys.APP_LANGUAGE].equals("en", ignoreCase = true)) "en" else "zh",
             ttsEnginePackage = ttsEnginePkg,
             ttsVoiceName = ttsVoiceName,
             ttsSpeechRate = ttsSpeechRate,
@@ -214,6 +217,11 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setDarkTheme(isDark: Boolean) {
         context.dataStore.edit { it[Keys.IS_DARK_THEME] = isDark }
+    }
+
+    suspend fun setLanguage(language: String) {
+        val normalized = if (language.equals("en", ignoreCase = true)) "en" else "zh"
+        context.dataStore.edit { it[Keys.APP_LANGUAGE] = normalized }
     }
 
     suspend fun setTtsEnginePackage(enginePackage: String) {

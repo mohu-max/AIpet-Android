@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aipet.android.data.WatchPhase
 import com.aipet.android.pet.PetUiRuntimeState
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.BlueAccent
 import com.aipet.android.ui.theme.IndigoPrimary
 import com.aipet.android.ui.theme.StatusGreen
@@ -62,6 +65,7 @@ import com.aipet.android.ui.theme.StatusRed
 import com.aipet.android.ui.theme.StatusRedDark
 import com.aipet.android.util.PermissionStatus
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     isDarkTheme: Boolean,
@@ -81,6 +85,7 @@ fun HomeScreen(
     onRequestNotification: () -> Unit,
     onRequestBatteryOptimization: () -> Unit
 ) {
+    val s = LocalStrings.current
     val greenColor = if (isDarkTheme) StatusGreenDark else StatusGreen
     val redColor = if (isDarkTheme) StatusRedDark else StatusRed
     val amberColor = Color(0xFFF59E0B)
@@ -131,7 +136,7 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "自动看屏吐槽",
+                                    text = s.autoWatchTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -140,7 +145,7 @@ fun HomeScreen(
                                     color = phaseColor.copy(alpha = 0.14f)
                                 ) {
                                     Text(
-                                        text = petState.watchPhase.displayLabel,
+                                        text = s.watchPhaseLabel(petState.watchPhase),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = phaseColor,
                                         fontWeight = FontWeight.Bold,
@@ -182,7 +187,7 @@ fun HomeScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "连续报错触发防风控熔断，已自动暂停看屏。检查网络或 API Key 后可重新打开开关恢复。",
+                                    text = s.circuitBreakerBanner,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = redColor
                                 )
@@ -190,10 +195,10 @@ fun HomeScreen(
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -201,7 +206,7 @@ fun HomeScreen(
                                 .copy(alpha = 0.12f)
                         ) {
                             Text(
-                                text = if (petState.hasScreenCapturePermission) "录屏已授权" else "录屏待授权",
+                                text = if (petState.hasScreenCapturePermission) s.screenPermGranted else s.screenPermPending,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (petState.hasScreenCapturePermission) greenColor else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
@@ -213,9 +218,26 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                         ) {
                             Text(
-                                text = "人设：$activePresetName",
+                                text = s.personaChipFmt(activePresetName),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                        ) {
+                            val memChipText = if (petState.memoryUnlimited) {
+                                s.memoryChipUnlimitedFmt(petState.memoryCount)
+                            } else {
+                                s.memoryChipLimitedFmt(petState.memoryCount, petState.memoryLimit)
+                            }
+                            Text(
+                                text = memChipText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                             )
                         }
@@ -226,7 +248,7 @@ fun HomeScreen(
                                 color = redColor.copy(alpha = 0.12f)
                             ) {
                                 Text(
-                                    text = "未填 Key",
+                                    text = s.missingApiKeyChip,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = redColor,
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
@@ -275,16 +297,16 @@ fun HomeScreen(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (ttsEnabled) "连接语音模型吐槽" else "仅气泡静音吐槽",
+                                    text = if (ttsEnabled) s.voiceRoastTitle else s.silentBubbleTitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = if (ttsEnabled) {
-                                        "当前引擎：$ttsBackendLabel · 与气泡同步发声"
+                                        s.voiceRoastSubtitleFmt(ttsBackendLabel)
                                     } else {
-                                        "跳过 TTS 合成，拿到回复零延迟弹出头顶气泡"
+                                        s.silentBubbleSubtitle
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -309,7 +331,7 @@ fun HomeScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("立刻看屏吐槽一次", fontWeight = FontWeight.SemiBold)
+                        Text(s.btnRoastNow, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -330,18 +352,18 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "权限体检卡片",
+                                text = s.permCardTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = if (permissions.allGranted) {
-                                    "全部 3 项关键权限均已就绪"
+                                    s.permAllReady
                                 } else {
-                                    "点击红灯项直达系统设置页开启"
+                                    s.permTapRedHint
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -370,8 +392,8 @@ fun HomeScreen(
 
                     PermissionCheckRow(
                         icon = Icons.Rounded.Layers,
-                        title = "悬浮窗权限",
-                        subtitle = "允许桌宠显示在其他应用与桌面之上",
+                        title = s.permOverlayTitle,
+                        subtitle = s.permOverlayDesc,
                         granted = permissions.overlayGranted,
                         greenColor = greenColor,
                         redColor = redColor,
@@ -385,8 +407,8 @@ fun HomeScreen(
 
                     PermissionCheckRow(
                         icon = Icons.Rounded.NotificationsActive,
-                        title = "通知权限",
-                        subtitle = "Android 13+ 前台服务保活与快捷按钮必需",
+                        title = s.permNotifTitle,
+                        subtitle = s.permNotifDesc,
                         granted = permissions.notificationGranted,
                         greenColor = greenColor,
                         redColor = redColor,
@@ -400,8 +422,8 @@ fun HomeScreen(
 
                     PermissionCheckRow(
                         icon = Icons.Rounded.BatteryChargingFull,
-                        title = "忽略电池优化",
-                        subtitle = "防止国产手机系统后台查杀桌宠进程",
+                        title = s.permBatteryTitle,
+                        subtitle = s.permBatteryDesc,
                         granted = permissions.batteryOptimizationIgnored,
                         greenColor = greenColor,
                         redColor = redColor,
@@ -433,15 +455,15 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "桌宠交互指南",
+                            text = s.guideTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    GuideBullet("自由拖拽", "按住小人带微震动与轻柔左右摇晃反馈，拖动至屏幕任意位置松手回弹，自动遮罩不触发误看屏。")
-                    GuideBullet("单击小人", "在身旁弹出迷你胶囊菜单（💬 对话 / 👀 吐槽 / ⏸️ 暂停看屏 / 🔊 语音·🔇 仅气泡 / ⚙️ 打开后台 / 🙈 隐藏进通知栏），弹出期间自动临时挂起看屏。")
-                    GuideBullet("双击小人", "跳过变化阈值，立刻截取当前屏幕交由多模态大脑实时吐槽并语音播报。")
-                    GuideBullet("悬浮主动对话", "点胶囊菜单 💬 对话拉起无缝软键盘弹窗，支持附带当前截图或纯文字速聊。")
+                    GuideBullet(s.guideDragTitle, s.guideDragDesc)
+                    GuideBullet(s.guideTapTitle, s.guideTapDesc)
+                    GuideBullet(s.guideDoubleTapTitle, s.guideDoubleTapDesc)
+                    GuideBullet(s.guideChatTitle, s.guideChatDesc)
                 }
             }
         }
@@ -456,6 +478,7 @@ private fun PetControlHeroCard(
     onStopPet: () -> Unit,
     onTogglePetVisibility: () -> Unit
 ) {
+    val s = LocalStrings.current
     val gradient = Brush.linearGradient(
         colors = listOf(IndigoPrimary, BlueAccent)
     )
@@ -479,18 +502,15 @@ private fun PetControlHeroCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "悬浮桌宠控制台",
+                            text = s.heroTitle,
                             style = MaterialTheme.typography.titleLarge,
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         val statusDesc = when {
-                            petState.isServiceRunning && petState.isPetVisible ->
-                                "状态：运行中 · 桌宠正在屏幕陪伴你"
-                            petState.isServiceRunning && !petState.isPetVisible ->
-                                "状态：后台常驻 · 小人已隐藏进通知栏"
-                            else ->
-                                "状态：未启动 · 点击下方按钮召唤桌宠"
+                            petState.isServiceRunning && petState.isPetVisible -> s.heroStatusRunning
+                            petState.isServiceRunning && !petState.isPetVisible -> s.heroStatusHidden
+                            else -> s.heroStatusStopped
                         }
                         Text(
                             text = statusDesc,
@@ -518,7 +538,7 @@ private fun PetControlHeroCard(
                                     )
                             )
                             Text(
-                                text = if (petState.isServiceRunning) "在线" else "休眠",
+                                text = if (petState.isServiceRunning) s.heroBadgeOnline else s.heroBadgeSleep,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color.White,
                                 fontWeight = FontWeight.SemiBold
@@ -548,11 +568,11 @@ private fun PetControlHeroCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (petState.isServiceRunning) {
-                            "关闭悬浮桌宠"
+                            s.btnStopPet
                         } else if (overlayGranted) {
-                            "启动悬浮桌宠"
+                            s.btnStartPet
                         } else {
-                            "开启悬浮窗权限并启动"
+                            s.btnGrantAndStartPet
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
@@ -576,7 +596,7 @@ private fun PetControlHeroCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (petState.isPetVisible) "暂时隐藏小人进通知栏" else "立即在屏幕上显示小人",
+                            text = if (petState.isPetVisible) s.btnHidePetToNotif else s.btnShowPetOnScreen,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
@@ -597,6 +617,7 @@ private fun PermissionCheckRow(
     redColor: Color,
     onClick: () -> Unit
 ) {
+    val s = LocalStrings.current
     val statusColor = if (granted) greenColor else redColor
     Row(
         modifier = Modifier
@@ -655,7 +676,7 @@ private fun PermissionCheckRow(
                         .background(statusColor)
                 )
                 Text(
-                    text = if (granted) "已开启" else "去开启",
+                    text = if (granted) s.permStatusGranted else s.permStatusEnable,
                     style = MaterialTheme.typography.labelMedium,
                     color = statusColor,
                     fontWeight = FontWeight.SemiBold

@@ -4,6 +4,8 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -42,8 +44,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -51,6 +56,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aipet.android.BuildConfig
+import com.aipet.android.ui.i18n.LocalAppLanguage
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.screens.AppearanceScreen
 import com.aipet.android.ui.screens.BrainScreen
 import com.aipet.android.ui.screens.HomeScreen
@@ -64,14 +71,6 @@ private data class NavTab(
     val icon: ImageVector
 )
 
-private val NAV_TABS = listOf(
-    NavTab("首页", Icons.Rounded.Home),
-    NavTab("大脑", Icons.Rounded.Psychology),
-    NavTab("语音", Icons.Rounded.RecordVoiceOver),
-    NavTab("外观", Icons.Rounded.Palette),
-    NavTab("日志", Icons.Rounded.Assessment)
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AiPetApp(viewModel: MainViewModel) {
@@ -79,6 +78,16 @@ fun AiPetApp(viewModel: MainViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val s = LocalStrings.current
+    val currentLanguage = LocalAppLanguage.current
+
+    val navTabs = listOf(
+        NavTab(s.navHome, Icons.Rounded.Home),
+        NavTab(s.navBrain, Icons.Rounded.Psychology),
+        NavTab(s.navVoice, Icons.Rounded.RecordVoiceOver),
+        NavTab(s.navAppearance, Icons.Rounded.Palette),
+        NavTab(s.navLogs, Icons.Rounded.Assessment)
+    )
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -90,6 +99,7 @@ fun AiPetApp(viewModel: MainViewModel) {
     val skins by viewModel.skins.collectAsStateWithLifecycle()
     val tokenStats by viewModel.tokenStats.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val unsavedGuard = remember { UnsavedGuardController() }
@@ -151,10 +161,54 @@ fun AiPetApp(viewModel: MainViewModel) {
                     }
                 },
                 actions = {
+                    // Compact "中 / EN" bilingual hot-switch pill right next to theme toggle
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)),
+                        modifier = Modifier
+                            .padding(end = 2.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .semantics { contentDescription = s.switchLanguageDesc }
+                            .clickable { viewModel.toggleLanguage() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "中",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (!currentLanguage.isEnglish) FontWeight.ExtraBold else FontWeight.Normal,
+                                color = if (!currentLanguage.isEnglish) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                }
+                            )
+                            Text(
+                                text = "/",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            )
+                            Text(
+                                text = "EN",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (currentLanguage.isEnglish) FontWeight.ExtraBold else FontWeight.Normal,
+                                color = if (currentLanguage.isEnglish) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                }
+                            )
+                        }
+                    }
+
                     IconButton(onClick = { viewModel.toggleDarkTheme() }) {
                         Icon(
                             imageVector = if (settings.isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = if (settings.isDarkTheme) "切换浅色主题" else "切换深色主题",
+                            contentDescription = if (settings.isDarkTheme) s.switchToLightTheme else s.switchToDarkTheme,
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -168,7 +222,7 @@ fun AiPetApp(viewModel: MainViewModel) {
             NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surface
             ) {
-                NAV_TABS.forEachIndexed { index, tab ->
+                navTabs.forEachIndexed { index, tab ->
                     NavigationBarItem(
                         selected = selectedTab == index,
                         onClick = {
@@ -206,24 +260,24 @@ fun AiPetApp(viewModel: MainViewModel) {
                     activePresetName = settings.brain.activePresetName,
                     hasApiKey = settings.brain.apiKey.isNotBlank(),
                     ttsEnabled = settings.voice.ttsEnabled,
-                    ttsBackendLabel = settings.voice.backend.displayLabel,
+                    ttsBackendLabel = s.ttsBackendLabel(settings.voice.backend),
                     onStartPet = {
                         val started = viewModel.startFloatingPet(context)
                         if (!started) {
                             scope.launch {
-                                snackbarHostState.showSnackbar("请先开启「悬浮窗权限」，返回后即可一键召唤桌宠")
+                                snackbarHostState.showSnackbar(s.noticeOverlayPermRequired)
                             }
                             PermissionHelper.openOverlaySettings(context)
                         } else {
                             scope.launch {
-                                snackbarHostState.showSnackbar("悬浮桌宠已启动！返回桌面或切换其他应用也能看到它")
+                                snackbarHostState.showSnackbar(s.noticePetStarted)
                             }
                         }
                     },
                     onStopPet = {
                         viewModel.stopFloatingPet(context)
                         scope.launch {
-                            snackbarHostState.showSnackbar("已关闭悬浮桌宠服务")
+                            snackbarHostState.showSnackbar(s.noticePetStopped)
                         }
                     },
                     onTogglePetVisibility = {
@@ -236,7 +290,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                         viewModel.setTtsEnabled(enabled)
                         scope.launch {
                             snackbarHostState.showSnackbar(
-                                if (enabled) "已开启语音播报吐槽" else "已切换为仅气泡静音吐槽模式"
+                                if (enabled) s.noticeHomeVoiceOn else s.noticeHomeBubbleOnly
                             )
                         }
                     },
@@ -404,7 +458,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                         val bubbled = viewModel.testSpeakAndBubble(context, text, emotion, draftVoice)
                         if (!bubbled) {
                             scope.launch {
-                                snackbarHostState.showSnackbar("已开始语音测试（在首页启动悬浮桌宠后可同步头顶冒泡）")
+                                snackbarHostState.showSnackbar(s.noticeVoiceTestLocalStarted)
                             }
                         }
                     },
@@ -423,9 +477,10 @@ fun AiPetApp(viewModel: MainViewModel) {
                         }
                     },
                     onSelectSkin = { skin ->
-                        viewModel.selectSkin(skin.id, skin.displayName)
+                        val localizedName = s.skinDisplayName(skin)
+                        viewModel.selectSkin(skin.id, localizedName)
                         scope.launch {
-                            snackbarHostState.showSnackbar("已切换桌宠形象：${skin.displayName}")
+                            snackbarHostState.showSnackbar(s.noticeSwitchedSkinFmt(localizedName))
                         }
                     },
                     onDeleteSkin = { skin ->
@@ -447,10 +502,16 @@ fun AiPetApp(viewModel: MainViewModel) {
                     isDarkTheme = settings.isDarkTheme,
                     tokenStats = tokenStats,
                     logs = logs,
+                    updateState = updateState,
                     onEnsureDateFresh = { viewModel.ensureTokenDateFresh() },
                     onResetTokenStats = { viewModel.resetTokenStats() },
                     onClearLogs = { viewModel.clearLogs() },
                     onExportLogsText = { onlyWarnError -> viewModel.exportLogsText(onlyWarnError) },
+                    onCheckUpdateManual = {
+                        viewModel.checkForUpdateManual { msg ->
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
                     onShowMessage = { msg ->
                         scope.launch { snackbarHostState.showSnackbar(msg) }
                     }
@@ -462,7 +523,7 @@ fun AiPetApp(viewModel: MainViewModel) {
     val targetBottomTab = pendingBottomTab
     if (targetBottomTab != null) {
         UnsavedChangesDialog(
-            sectionName = unsavedGuard.sectionName.ifBlank { NAV_TABS[selectedTab].label },
+            sectionName = unsavedGuard.sectionName.ifBlank { navTabs[selectedTab].label },
             onSaveAndContinue = {
                 pendingBottomTab = null
                 val saver = unsavedGuard.saveAction

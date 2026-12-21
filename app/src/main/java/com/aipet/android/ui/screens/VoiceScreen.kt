@@ -93,6 +93,7 @@ import com.aipet.android.ui.ModelFetchUiState
 import com.aipet.android.ui.UnsavedChangesDialog
 import com.aipet.android.ui.UnsavedGuardController
 import com.aipet.android.ui.VoiceFetchUiState
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.StatusGreen
 import com.aipet.android.ui.theme.StatusGreenDark
 import com.aipet.android.ui.theme.StatusRed
@@ -142,6 +143,7 @@ fun VoiceScreen(
     onTestSpeakAndBubble: (text: String, emotion: String, draftVoice: VoiceSettings) -> Unit,
     onStopSpeaking: () -> Unit
 ) {
+    val s = LocalStrings.current
     val greenColor = if (isDarkTheme) StatusGreenDark else StatusGreen
     val redColor = if (isDarkTheme) StatusRedDark else StatusRed
 
@@ -201,7 +203,7 @@ fun VoiceScreen(
     }
 
     SideEffect {
-        unsavedGuard.sectionName = "语音 API 渠道「${voiceSettings.activeChannelName}」"
+        unsavedGuard.sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName)
         unsavedGuard.isDirtyProvider = { isOpenAiDirty }
         unsavedGuard.saveAction = { onSaved ->
             onSaveOpenAiChannel(
@@ -232,8 +234,8 @@ fun VoiceScreen(
     var pendingChannelSwitch by remember { mutableStateOf<String?>(null) }
     var pendingBackendSwitch by remember { mutableStateOf<TtsBackend?>(null) }
 
-    val endpointPreview = remember(openAiBaseUrl) {
-        UrlUtils.formatEndpointPreview(openAiBaseUrl, OpenAiEndpointKind.TTS)
+    val endpointPreview = remember(openAiBaseUrl, s) {
+        UrlUtils.formatEndpointPreview(openAiBaseUrl, OpenAiEndpointKind.TTS, s)
     }
     val endpointValid = remember(openAiBaseUrl) {
         UrlUtils.normalizeOpenAiUrl(openAiBaseUrl, OpenAiEndpointKind.TTS).valid
@@ -251,13 +253,13 @@ fun VoiceScreen(
 
     val selectedSystemEngineLabel = ttsState.engines
         .firstOrNull { it.packageName == ttsState.selectedEnginePackage }
-        ?.let { if (it.isDefault) "${it.label}（系统默认）" else it.label }
-        ?: ttsState.selectedEnginePackage.ifBlank { "系统默认语音引擎" }
+        ?.let { if (it.isDefault) s.systemDefaultTagFmt(it.label) else it.label }
+        ?: ttsState.selectedEnginePackage.ifBlank { s.systemDefaultEngineFallback }
 
     val selectedSystemVoiceLabel = ttsState.voices
         .firstOrNull { it.name == ttsState.selectedVoiceName }
         ?.displayLabel
-        ?: if (ttsState.voices.isEmpty()) "使用引擎默认音色" else "请选择音色"
+        ?: if (ttsState.voices.isEmpty()) s.useEngineDefaultVoice else s.selectVoiceHint
 
     val backends = listOf(TtsBackend.SYSTEM, TtsBackend.OPENAI)
 
@@ -284,7 +286,7 @@ fun VoiceScreen(
                         shape = SegmentedButtonDefaults.itemShape(index = index, count = backends.size),
                         label = {
                             Text(
-                                text = backend.displayLabel,
+                                text = s.ttsBackendLabel(backend),
                                 fontWeight = if (voiceSettings.backend == backend) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
@@ -336,15 +338,15 @@ fun VoiceScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "启用语音合成",
+                                text = s.enableTtsTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
                                 text = if (voiceSettings.ttsEnabled) {
-                                    "当前引擎：${voiceSettings.backend.displayLabel}"
+                                    s.currentEngineFmt(s.ttsBackendLabel(voiceSettings.backend))
                                 } else {
-                                    "静音模式：跳过语音合成，只弹头顶气泡，响应更快"
+                                    s.silentModeDesc
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -365,7 +367,7 @@ fun VoiceScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "语音音量（全局生效）",
+                                text = s.globalVolumeLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -408,7 +410,7 @@ fun VoiceScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Android 系统原生语音（离线兜底）",
+                                    text = s.systemTtsTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -420,8 +422,17 @@ fun VoiceScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.height(3.dp))
+                            val localizedTtsStatus = when {
+                                ttsState.isInitializing -> s.systemTtsInitializing
+                                ttsState.isReady -> s.systemTtsReadyFmt(
+                                    ttsState.engines.firstOrNull { it.packageName == ttsState.selectedEnginePackage }?.label
+                                        ?: s.systemDefaultEngineFallback,
+                                    ttsState.voices.size
+                                )
+                                else -> s.systemTtsUnavailable
+                            }
                             Text(
-                                text = ttsState.statusMessage,
+                                text = localizedTtsStatus,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -429,7 +440,7 @@ fun VoiceScreen(
                         IconButton(onClick = onRefreshSystemTts) {
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "刷新语音引擎",
+                                contentDescription = s.refreshTtsDesc,
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -449,7 +460,7 @@ fun VoiceScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Text(
-                            text = "原生引擎与音色",
+                            text = s.systemEngineVoiceTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -466,7 +477,7 @@ fun VoiceScreen(
                                 value = selectedSystemEngineLabel,
                                 onValueChange = {},
                                 readOnly = true,
-                                label = { Text("语音引擎（共 ${ttsState.engines.size} 个）") },
+                                label = { Text(s.voiceEngineCountFmt(ttsState.engines.size)) },
                                 trailingIcon = {
                                     ExposedDropdownMenuDefaults.TrailingIcon(expanded = systemEngineExpanded)
                                 },
@@ -485,7 +496,7 @@ fun VoiceScreen(
                                         text = {
                                             Column {
                                                 Text(
-                                                    text = if (engine.isDefault) "${engine.label}（系统默认）" else engine.label,
+                                                    text = if (engine.isDefault) s.systemDefaultTagFmt(engine.label) else engine.label,
                                                     fontWeight = FontWeight.Medium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
@@ -520,7 +531,7 @@ fun VoiceScreen(
                                 value = selectedSystemVoiceLabel,
                                 onValueChange = {},
                                 readOnly = true,
-                                label = { Text("可用音色（共 ${ttsState.voices.size} 个，中文离线优先）") },
+                                label = { Text(s.availableVoicesCountFmt(ttsState.voices.size)) },
                                 trailingIcon = {
                                     ExposedDropdownMenuDefaults.TrailingIcon(expanded = systemVoiceExpanded)
                                 },
@@ -557,7 +568,7 @@ fun VoiceScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("语速", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(s.speechRateLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
                                     text = String.format(Locale.US, "%.2fx", ttsState.speechRate),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -593,7 +604,7 @@ fun VoiceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "OpenAI TTS 渠道方案",
+                                text = s.openAiTtsChannelsTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -608,7 +619,7 @@ fun VoiceScreen(
                                 value = voiceSettings.activeChannelName,
                                 onValueChange = {},
                                 readOnly = true,
-                                label = { Text("当前渠道（共 ${voiceSettings.channels.size} 套）") },
+                                label = { Text(s.currentChannelCountFmt(voiceSettings.channels.size)) },
                                 trailingIcon = {
                                     ExposedDropdownMenuDefaults.TrailingIcon(expanded = openAiChannelExpanded)
                                 },
@@ -699,7 +710,7 @@ fun VoiceScreen(
                             ) {
                                 Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(5.dp))
-                                Text(if (isOpenAiDirty) "保存修改" else "保存当前", fontWeight = if (isOpenAiDirty) FontWeight.Bold else FontWeight.Medium)
+                                Text(if (isOpenAiDirty) s.saveChanges else s.saveCurrent, fontWeight = if (isOpenAiDirty) FontWeight.Bold else FontWeight.Medium)
                             }
 
                             OutlinedButton(
@@ -709,7 +720,7 @@ fun VoiceScreen(
                             ) {
                                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("另存为")
+                                Text(s.saveAs)
                             }
 
                             OutlinedButton(
@@ -719,7 +730,7 @@ fun VoiceScreen(
                             ) {
                                 Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("重命名")
+                                Text(s.rename)
                             }
 
                             if (voiceSettings.channels.size > 1) {
@@ -735,7 +746,7 @@ fun VoiceScreen(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("删除", color = redColor)
+                                    Text(s.delete, color = redColor)
                                 }
                             }
                         }
@@ -760,7 +771,7 @@ fun VoiceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "OpenAI 兼容 TTS 接口配置",
+                                text = s.openAiTtsConfigTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -774,8 +785,8 @@ fun VoiceScreen(
                             OutlinedTextField(
                                 value = openAiBaseUrl,
                                 onValueChange = { openAiBaseUrl = it },
-                                label = { Text("Base URL（自动补全 /v1/audio/speech，末尾 # 直连）") },
-                                placeholder = { Text("如 http://192.168.1.10:9880 或 https://api.openai.com") },
+                                label = { Text(s.ttsBaseUrlLabel) },
+                                placeholder = { Text(s.ttsBaseUrlPlaceholder) },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp)
@@ -795,8 +806,8 @@ fun VoiceScreen(
                         OutlinedTextField(
                             value = openAiApiKey,
                             onValueChange = { openAiApiKey = it },
-                            label = { Text("API Key（本地免密 CosyVoice 可留空）") },
-                            placeholder = { Text("留空时不发送 Authorization 请求头") },
+                            label = { Text(s.ttsApiKeyLabel) },
+                            placeholder = { Text(s.ttsApiKeyPlaceholder) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             visualTransformation = if (showApiKey) {
@@ -808,7 +819,7 @@ fun VoiceScreen(
                                 IconButton(onClick = { showApiKey = !showApiKey }) {
                                     Icon(
                                         imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                        contentDescription = if (showApiKey) "隐藏 Key" else "显示 Key"
+                                        contentDescription = if (showApiKey) s.hideKeyDesc else s.showKeyDesc
                                     )
                                 }
                             },
@@ -820,8 +831,8 @@ fun VoiceScreen(
                             OutlinedTextField(
                                 value = openAiModel,
                                 onValueChange = { openAiModel = it },
-                                label = { Text("语音模型 ID（可手输或拉取后搜索）") },
-                                placeholder = { Text("如 gpt-4o-mini-tts / Fun-CosyVoice3-0.5B") },
+                                label = { Text(s.ttsModelIdLabel) },
+                                placeholder = { Text(s.ttsModelIdPlaceholder) },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp)
@@ -843,7 +854,7 @@ fun VoiceScreen(
                                         Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (ttsModelFetchState.isFetching) "获取中..." else "获取模型")
+                                    Text(if (ttsModelFetchState.isFetching) s.fetching else s.fetchModels)
                                 }
 
                                 if (ttsModelFetchState.models.isNotEmpty()) {
@@ -853,7 +864,7 @@ fun VoiceScreen(
                                     ) {
                                         Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(5.dp))
-                                        Text("选择模型 (${ttsModelFetchState.models.size})")
+                                        Text(s.selectModelCountFmt(ttsModelFetchState.models.size))
                                     }
                                 }
                             }
@@ -872,8 +883,8 @@ fun VoiceScreen(
                             OutlinedTextField(
                                 value = openAiVoice,
                                 onValueChange = { openAiVoice = it },
-                                label = { Text("音色 Voice（支持探测或直接手动输入）") },
-                                placeholder = { Text("如 alloy / 你的 CosyVoice 角色名") },
+                                label = { Text(s.ttsVoiceLabel) },
+                                placeholder = { Text(s.ttsVoicePlaceholder) },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp)
@@ -895,7 +906,7 @@ fun VoiceScreen(
                                         Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
                                     }
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (ttsVoiceFetchState.isFetching) "探测中..." else "获取音色")
+                                    Text(if (ttsVoiceFetchState.isFetching) s.probingVoices else s.fetchVoices)
                                 }
 
                                 val voiceListForPicker = ttsVoiceFetchState.voices.ifEmpty { UrlUtils.OPENAI_STANDARD_VOICES }
@@ -907,9 +918,9 @@ fun VoiceScreen(
                                     Spacer(modifier = Modifier.width(5.dp))
                                     Text(
                                         if (ttsVoiceFetchState.voices.isNotEmpty()) {
-                                            "选择音色 (${voiceListForPicker.size})"
+                                            s.selectVoiceCountFmt(voiceListForPicker.size)
                                         } else {
-                                            "预设音色 (${voiceListForPicker.size})"
+                                            s.presetVoicesCountFmt(voiceListForPicker.size)
                                         }
                                     )
                                 }
@@ -936,7 +947,7 @@ fun VoiceScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("语速 (speed)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(s.ttsSpeedLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
                                     text = String.format(Locale.US, "%.2fx", openAiSpeed),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -951,10 +962,10 @@ fun VoiceScreen(
                             )
                         }
 
-                        // Audio Format (wav / mp3, default wav)
+                        // Audio Format (mp3 / wav, default mp3)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "返回音频格式（response_format）",
+                                text = s.audioFormatLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
                             )
@@ -967,7 +978,7 @@ fun VoiceScreen(
                                         shape = SegmentedButtonDefaults.itemShape(idx, formats.size),
                                         label = {
                                             Text(
-                                                text = if (fmt == "wav") "WAV（默认/低延迟）" else "MP3（省流量）",
+                                                text = if (fmt == "wav") s.wavFormatLabel else s.mp3FormatLabel,
                                                 maxLines = 1
                                             )
                                         }
@@ -980,10 +991,10 @@ fun VoiceScreen(
                         OutlinedTextField(
                             value = openAiInstructions,
                             onValueChange = { openAiInstructions = it },
-                            label = { Text("情绪指令模板 instructions（可选）") },
-                            placeholder = { Text("留空不传；填 {emotion} 自动替换 VLM 语气词，如：请用{emotion}的语气朗读") },
+                            label = { Text(s.instructionsLabel) },
+                            placeholder = { Text(s.instructionsPlaceholder) },
                             supportingText = {
-                                Text("读取超时已设为 120 秒（适配本地 CosyVoice 3 微调模型切换加载）；若接口返回 400/422 将自动移除 instructions 重试一次。")
+                                Text(s.instructionsSupporting)
                             },
                             modifier = Modifier.fillMaxWidth(),
                             minLines = 2,
@@ -1012,7 +1023,7 @@ fun VoiceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "发声与桌宠冒泡测试",
+                            text = s.voiceTestTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1022,10 +1033,10 @@ fun VoiceScreen(
                         ) {
                             Text(
                                 text = when {
-                                    ttsState.isSynthesizing -> "音频合成中..."
-                                    ttsState.isSpeaking -> "播报中..."
-                                    petState.isServiceRunning && petState.isPetVisible -> "桌宠联动已就绪"
-                                    else -> "仅本地发声"
+                                    ttsState.isSynthesizing -> s.statusSynthesizing
+                                    ttsState.isSpeaking -> s.statusSpeaking
+                                    petState.isServiceRunning && petState.isPetVisible -> s.statusPetLinked
+                                    else -> s.statusLocalOnly
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -1037,8 +1048,8 @@ fun VoiceScreen(
                     OutlinedTextField(
                         value = voiceSettings.testText,
                         onValueChange = onTestTextChange,
-                        label = { Text("测试朗读台词") },
-                        placeholder = { Text("输入一句想让 AIpet 朗读并冒泡的话...") },
+                        label = { Text(s.testTextLabel) },
+                        placeholder = { Text(s.testTextPlaceholder) },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 2,
                         maxLines = 4,
@@ -1048,8 +1059,8 @@ fun VoiceScreen(
                     OutlinedTextField(
                         value = voiceSettings.testEmotion,
                         onValueChange = onTestEmotionChange,
-                        label = { Text("可选测试情绪词（注入 {emotion}）") },
-                        placeholder = { Text("例如：俏皮调侃 / 开心雀跃 / 温柔鼓励（可留空）") },
+                        label = { Text(s.testEmotionLabel) },
+                        placeholder = { Text(s.testEmotionPlaceholder) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
@@ -1088,7 +1099,7 @@ fun VoiceScreen(
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (ttsState.isSynthesizing) "正在合成音频..." else "测试发声并冒泡",
+                                text = if (ttsState.isSynthesizing) s.synthesizingAudioBtn else s.testSpeakAndBubbleBtn,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -1101,7 +1112,7 @@ fun VoiceScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.StopCircle,
-                                    contentDescription = "停止播报",
+                                    contentDescription = s.stopSpeakingDesc,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -1115,10 +1126,10 @@ fun VoiceScreen(
     // Dialogs for OpenAI TTS channel management & searchable pickers
     if (showSaveAsDialog) {
         VoiceTextInputDialog(
-            title = "另存为新语音渠道",
-            label = "新渠道名称",
+            title = s.saveAsNewVoiceChannelTitle,
+            label = s.newChannelNameLabel,
             initialValue = "",
-            confirmText = "保存",
+            confirmText = s.save,
             onDismiss = { showSaveAsDialog = false },
             onConfirm = { newName ->
                 showSaveAsDialog = false
@@ -1140,7 +1151,7 @@ fun VoiceScreen(
     val targetChannel = pendingChannelSwitch
     if (targetChannel != null) {
         UnsavedChangesDialog(
-            sectionName = "语音渠道「${voiceSettings.activeChannelName}」",
+            sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingChannelSwitch = null
                 onSaveOpenAiChannel(
@@ -1168,7 +1179,7 @@ fun VoiceScreen(
     val targetBackend = pendingBackendSwitch
     if (targetBackend != null) {
         UnsavedChangesDialog(
-            sectionName = "语音渠道「${voiceSettings.activeChannelName}」",
+            sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingBackendSwitch = null
                 onSaveOpenAiChannel(
@@ -1195,10 +1206,10 @@ fun VoiceScreen(
 
     if (showRenameDialog) {
         VoiceTextInputDialog(
-            title = "重命名语音渠道",
-            label = "新名称",
+            title = s.renameVoiceChannelTitle,
+            label = s.newNameLabel,
             initialValue = voiceSettings.activeChannelName,
-            confirmText = "确定",
+            confirmText = s.confirm,
             onDismiss = { showRenameDialog = false },
             onConfirm = { newName ->
                 showRenameDialog = false
@@ -1210,26 +1221,26 @@ fun VoiceScreen(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("删除语音渠道") },
-            text = { Text("确定要删除语音渠道「${voiceSettings.activeChannelName}」吗？") },
+            title = { Text(s.deleteVoiceChannelTitle) },
+            text = { Text(s.deleteVoiceChannelConfirmFmt(voiceSettings.activeChannelName)) },
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
                     onDeleteOpenAiChannel(voiceSettings.activeChannelName)
                 }) {
-                    Text("删除", color = redColor)
+                    Text(s.delete, color = redColor)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+                TextButton(onClick = { showDeleteConfirm = false }) { Text(s.cancel) }
             }
         )
     }
 
     if (showTtsModelPicker) {
         SearchableItemPickerDialog(
-            title = "选择 TTS 模型",
-            placeholder = "输入关键词模糊搜索，如 cosy / tts / fish",
+            title = s.chooseTtsModelTitle,
+            placeholder = s.searchTtsModelPlaceholder,
             items = ttsModelFetchState.models,
             selectedItem = openAiModel,
             onDismiss = { showTtsModelPicker = false },
@@ -1243,8 +1254,8 @@ fun VoiceScreen(
     if (showTtsVoicePicker) {
         val voices = ttsVoiceFetchState.voices.ifEmpty { UrlUtils.OPENAI_STANDARD_VOICES }
         SearchableItemPickerDialog(
-            title = "选择音色 Voice",
-            placeholder = "输入关键词模糊搜索音色名",
+            title = s.chooseTtsVoiceTitle,
+            placeholder = s.searchTtsVoicePlaceholder,
             items = voices,
             selectedItem = openAiVoice,
             onDismiss = { showTtsVoicePicker = false },
@@ -1265,6 +1276,7 @@ private fun VoiceTextInputDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
+    val s = LocalStrings.current
     var text by remember(initialValue) { mutableStateOf(initialValue) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1288,7 +1300,7 @@ private fun VoiceTextInputDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
         }
     )
 }
@@ -1302,6 +1314,7 @@ private fun SearchableItemPickerDialog(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit
 ) {
+    val s = LocalStrings.current
     var query by remember { mutableStateOf("") }
     val filtered = remember(items, query) {
         val kw = query.trim().lowercase()
@@ -1318,7 +1331,7 @@ private fun SearchableItemPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("$title（共 ${filtered.size} 项）") },
+        title = { Text(s.pickerCountTitleFmt(title, filtered.size)) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1374,7 +1387,7 @@ private fun SearchableItemPickerDialog(
                     if (filtered.isEmpty()) {
                         item {
                             Text(
-                                text = "没有匹配项，也可关闭弹窗后直接手动输入。",
+                                text = s.noMatchingItemHint,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(12.dp)
@@ -1385,7 +1398,7 @@ private fun SearchableItemPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(s.close) }
         }
     )
 }

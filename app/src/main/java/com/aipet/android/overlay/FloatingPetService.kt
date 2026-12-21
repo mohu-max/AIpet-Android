@@ -41,6 +41,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import com.aipet.android.AiPetApplication
 import com.aipet.android.MainActivity
 import com.aipet.android.R
@@ -49,6 +50,7 @@ import com.aipet.android.data.TtsBackend
 import com.aipet.android.monitor.AppLogger
 import com.aipet.android.pet.PetWatchCoordinator
 import com.aipet.android.skin.PetSkinItem
+import com.aipet.android.ui.i18n.AppI18n
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -90,10 +92,20 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         private const val ALERT_NOTIFICATION_ID = 1002
         private const val DOUBLE_TAP_TIMEOUT_MS = 230L
         private const val BUBBLE_AUTO_HIDE_DELAY_MS = 2000L
-        // Visual pet body stays ~80dp x 80dp; outer overlay adds safe transparent margins
-        // (~22dp top for ••• / sparkles / marks, ~13dp left/right for ±7° wobble & upper-right marks)
-        private const val BASE_OVERLAY_W_DP = 106
-        private const val BASE_OVERLAY_H_DP = 108
+        // Window 1: Opaque avatar body render window (NO FLAG_NOT_TOUCHABLE, alpha = 1.0f).
+        // Tightly wraps the ~80dp x 80dp visual body with minimal wobble/bounce margins
+        // (8dp top, 6dp sides, 4dp bottom) — no permanent 21% top dead zone blocking underlying apps.
+        private const val BASE_OVERLAY_W_DP = 92
+        private const val BASE_OVERLAY_H_DP = 92
+        // Window 2: Independent on-demand effect overlay (FLAG_NOT_TOUCHABLE; addView on demand, removeViewImmediate while idle).
+        // Extends outward around the 92dp x 92dp body window to match the original 106dp x 107dp effect zone.
+        private const val EFFECT_EXTRA_TOP_DP = 15
+        private const val EFFECT_EXTRA_SIDE_DP = 7
+        // Window 3: Compact transparent touch hitbox window (~90% of visual ~80dp body, min floor 48dp)
+        // so surrounding transparent areas pass touches cleanly through to underlying apps.
+        private const val BASE_TOUCH_W_DP = 72
+        private const val BASE_TOUCH_H_DP = 74
+        private const val MIN_TOUCH_SIZE_DP = 48
     }
 
     private lateinit var app: AiPetApplication
@@ -105,6 +117,15 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     private var petView: PetAvatarView? = null
     private var petParams: WindowManager.LayoutParams? = null
+
+    private var effectView: PetEffectOverlay? = null
+    private var effectParams: WindowManager.LayoutParams? = null
+    private var isEffectWindowAttached: Boolean = false
+
+    private var touchView: PetTouchHitboxView? = null
+    private var touchParams: WindowManager.LayoutParams? = null
+
+    private var currentMood: String = "idle"
 
     private var menuView: View? = null
     private var menuParams: WindowManager.LayoutParams? = null
@@ -119,6 +140,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     private var isPetVisible = true
     private var isDarkTheme = false
+    private var currentLanguageCode = "zh"
     private var isTtsEnabled = true
     private var isOpenAiTtsBackend = false
     private var currentPetScale = 1.0f
@@ -170,12 +192,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         serviceScope.launch {
             app.settingsRepository.settingsFlow.collect { settings ->
                 val themeChanged = isDarkTheme != settings.isDarkTheme
+                val languageChanged = currentLanguageCode != settings.language
                 isDarkTheme = settings.isDarkTheme
+                currentLanguageCode = settings.language
+                AppI18n.updateLanguage(settings.language)
                 isTtsEnabled = settings.voice.ttsEnabled
                 isOpenAiTtsBackend = settings.voice.backend == TtsBackend.OPENAI
                 savedPosXRatio = settings.petPosXRatio
                 savedPosYRatio = settings.petPosYRatio
                 petView?.setDarkTheme(isDarkTheme)
+                effectView?.setDarkTheme(isDarkTheme)
 
                 // Restore persisted position if overlay attached before first DataStore emission
                 if (!hasAppliedInitialSavedPos) {
@@ -196,6 +222,12 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 }
                 if (themeChanged) {
                     bubbleView?.let { applyBubbleStyle(it) }
+                }
+                if (languageChanged) {
+                    updateNotification()
+                    if (menuView != null) {
+                        showQuickMenu()
+                    }
                 }
 
                 // Hot-swap custom skin
@@ -313,7 +345,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                             emotion = emotion,
                             voiceConfigOverride = draftOverride,
                             onError = { err ->
-                                app.petRuntimeState.postNotice("语音测试异常：${err.take(70)}")
+                                app.petRuntimeState.postNotice(AppI18n.current.noticeTtsTestErrorFmt(err.take(70)))
                             }
                         )
                     }
@@ -388,7 +420,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val pendingChatText = intent.getStringExtra(ScreenCapturePermissionActivity.EXTRA_CHAT_TEXT).orEmpty()
 
         if (resultCode != Activity.RESULT_OK || data == null) {
-            app.petRuntimeState.postNotice("屏幕共享授权未通过。")
+            app.petRuntimeState.postNotice(AppI18n.current.noticeProjectionDenied)
             return
         }
 
@@ -401,7 +433,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             attachOverlayIfPermitted = attachOverlay
         )
         if (!fgsOk) {
-            app.petRuntimeState.postNotice("无法升级前台服务权限以启用看屏，请检查通知权限。")
+            app.petRuntimeState.postNotice(AppI18n.current.noticeFgsUpgradeFailed)
             return
         }
 
@@ -410,7 +442,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = mpManager.getMediaProjection(resultCode, data)
             if (projection == null) {
-                app.petRuntimeState.postNotice("获取系统屏幕共享句柄失败，请重试。")
+                app.petRuntimeState.postNotice(AppI18n.current.noticeProjectionHandleFailed)
                 return
             }
 
@@ -425,7 +457,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         } catch (e: Exception) {
             hasMediaProjectionFgs = false
             app.petRuntimeState.setScreenCapturePermission(false)
-            app.petRuntimeState.postNotice("启动屏幕捕获引擎失败：${e.localizedMessage ?: "未知错误"}")
+            app.petRuntimeState.postNotice(AppI18n.current.noticeCaptureStartFailedFmt(e.localizedMessage ?: "Unknown"))
             return
         }
 
@@ -523,6 +555,8 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         hideBubbleImmediate()
         hideTipImmediate()
         petView?.visibility = View.GONE
+        detachEffectWindow()
+        touchView?.visibility = View.GONE
         app.watchCoordinator.onPetHidden()
         app.petRuntimeState.setPetVisible(false)
         updateNotification()
@@ -530,12 +564,19 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     private fun showPetFromNotification() {
         if (!Settings.canDrawOverlays(this)) return
-        if (petView == null) {
+        if (petView == null || touchView == null) {
             createAndAttachPetView()
         }
         isPetVisible = true
         petView?.visibility = View.VISIBLE
+        touchView?.visibility = View.VISIBLE
         clampPetPosition(updateWindow = true)
+        if (currentMood != "idle") {
+            attachOrUpdateEffectWindow()
+            effectView?.setMood(currentMood)
+        } else {
+            detachEffectWindow()
+        }
         app.petRuntimeState.setPetVisible(true)
         app.watchCoordinator.onPetShown()
         updateNotification()
@@ -551,6 +592,17 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             val w = maxOf(pView.width, pParams.width)
             val h = maxOf(pView.height, pParams.height)
             rects.add(Rect(pParams.x, pParams.y, pParams.x + w, pParams.y + h))
+        }
+        val eView = effectView
+        val eParams = effectParams
+        if (isEffectWindowAttached && eView != null && eParams != null &&
+            eView.isAttachedToWindow && eView.visibility == View.VISIBLE
+        ) {
+            val w = maxOf(eView.width, eParams.width)
+            val h = maxOf(eView.height, eParams.height)
+            if (w > 0 && h > 0) {
+                rects.add(Rect(eParams.x, eParams.y, eParams.x + w, eParams.y + h))
+            }
         }
         val bView = bubbleView
         val bParams = bubbleParams
@@ -576,7 +628,31 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     override fun isPetVisible(): Boolean = petView != null && isPetVisible
 
     override fun onPetMoodChanged(mood: String) {
-        petView?.setMood(mood)
+        applyPetMood(mood)
+    }
+
+    private fun applyPetMood(mood: String) {
+        val normalized = when (mood.lowercase()) {
+            "think", "talk", "happy", "tease", "shock" -> mood.lowercase()
+            else -> "idle"
+        }
+        currentMood = normalized
+        petView?.setMood(normalized)
+
+        if (normalized != "idle") {
+            if (isPetVisible && petView != null && petParams != null) {
+                attachOrUpdateEffectWindow()
+                effectView?.setMood(normalized)
+            }
+        } else {
+            val eView = effectView
+            if (isEffectWindowAttached && eView != null && eView.isAttachedToWindow) {
+                eView.setMood("idle")
+            } else {
+                eView?.resetToIdleImmediate()
+                detachEffectWindow()
+            }
+        }
     }
 
     override fun showBubbleText(text: String) {
@@ -611,7 +687,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         )
         val alert = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_pet_notification)
-            .setContentTitle("AIpet 自动看屏已熔断暂停")
+            .setContentTitle(AppI18n.current.notifCircuitBreakerTitle)
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setAutoCancel(true)
@@ -682,25 +758,26 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val s = AppI18n.current
         val runtime = app.petRuntimeState.state.value
-        val toggleLabel = if (isVisible) "隐藏小人" else "显示小人"
+        val toggleLabel = if (isVisible) s.notifActionHide else s.notifActionShow
         val statusText = when {
-            !isVisible -> "小人已藏进通知栏 · 点击“显示小人”唤回"
+            !isVisible -> s.notifHiddenText
             runtime.circuitBreakerTripped -> "⚠️ ${runtime.watchStatusDetail}"
             runtime.autoWatchEnabled -> "👀 ${runtime.watchStatusDetail}"
-            else -> "悬浮桌宠已就绪 · 单击菜单 / 双击看屏吐槽"
+            else -> s.notifReadyText
         }
 
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_pet_notification)
-            .setContentTitle("AIpet 桌宠运行中")
+            .setContentTitle(s.notifTitle)
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppPending)
             .addAction(0, toggleLabel, togglePending)
-            .addAction(0, "关闭服务", stopPending)
+            .addAction(0, s.notifActionStop, stopPending)
             .build()
     }
 
@@ -715,6 +792,151 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val outW = rawW.coerceIn(dp(52), maxAllowed)
         val outH = rawH.coerceIn(dp(54), maxAllowed)
         return Pair(outW, outH)
+    }
+
+    /**
+     * 计算独立透明触控热区窗尺寸：
+     * - 基线 72dp × 74dp × scale（约为可视身体 80dp 的 ~90%），外围透明边距 100% 穿透给底层 App；
+     * - 缩放小时保底不低于 48dp，且不超过当前可视主体宽高，确保拖拽、单击、双击始终顺手。
+     */
+    private fun computeTouchSizePx(scale: Float, overlayW: Int, overlayH: Int): Pair<Int, Int> {
+        val clamped = scale.coerceIn(0.5f, 2.0f)
+        val sideInset = (overlayW * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
+        val topInset = (overlayH * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
+        val bottomInset = (overlayH * PetAvatarView.BOTTOM_BODY_MARGIN_RATIO).roundToInt()
+        val bodyW = (overlayW - sideInset * 2).coerceAtLeast(dp(MIN_TOUCH_SIZE_DP))
+        val bodyH = (overlayH - topInset - bottomInset).coerceAtLeast(dp(MIN_TOUCH_SIZE_DP))
+
+        val minFloor = dp(MIN_TOUCH_SIZE_DP)
+        val rawW = (dp(BASE_TOUCH_W_DP) * clamped).roundToInt()
+        val rawH = (dp(BASE_TOUCH_H_DP) * clamped).roundToInt()
+        val outW = rawW.coerceIn(minFloor, bodyW.coerceAtMost(overlayW))
+        val outH = rawH.coerceIn(minFloor, bodyH.coerceAtMost(overlayH))
+        return Pair(outW, outH)
+    }
+
+    /**
+     * 按需挂载或更新独立透明特效窗（••• / 星星 / 音符 / 感叹号 / 声波）：
+     * 每次挂载前严格依据最新 petParams 与 currentPetScale 计算 effectParams，
+     * 再调用 addView / updateViewLayout，彻底杜绝 SurfaceFlinger 旧坐标首帧闪现。
+     */
+    private fun attachOrUpdateEffectWindow() {
+        if (!isPetVisible || petView == null || petParams == null) return
+        if (!Settings.canDrawOverlays(this)) return
+
+        val eView = effectView ?: PetEffectOverlay(this).apply {
+            setDarkTheme(isDarkTheme)
+            onIdleReached = {
+                if (effectView === this && currentMood == "idle") {
+                    detachEffectWindow()
+                }
+            }
+        }.also { effectView = it }
+
+        val eParams = effectParams ?: WindowManager.LayoutParams(
+            0,
+            0,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            alpha = 1.0f
+        }.also { effectParams = it }
+
+        syncEffectWindowToPet(updateWindow = false)
+        eView.visibility = View.VISIBLE
+
+        if (isEffectWindowAttached && eView.isAttachedToWindow) {
+            safeUpdateViewLayout(eView, eParams)
+        } else {
+            isEffectWindowAttached = false
+            try {
+                windowManager.addView(eView, eParams)
+                isEffectWindowAttached = true
+            } catch (_: Exception) {
+                isEffectWindowAttached = false
+            }
+        }
+    }
+
+    /**
+     * 安全卸载独立特效窗：待机（idle）或隐藏小人时释放 WindowManager 窗口，零残留死区。
+     */
+    private fun detachEffectWindow() {
+        val eView = effectView
+        if (eView == null) {
+            isEffectWindowAttached = false
+            return
+        }
+        if (!isEffectWindowAttached && !eView.isAttachedToWindow) return
+        runCatching {
+            if (eView.isAttachedToWindow) {
+                windowManager.removeViewImmediate(eView)
+            }
+        }
+        isEffectWindowAttached = false
+    }
+
+    /**
+     * 将独立透明特效窗（••• / 星星 / 音符 / 感叹号 / 声波）锚定到小人本体窗外围：
+     * 仅在已挂载显示时调用 updateViewLayout 实时跟手/跟缩放/跟旋屏；待机卸载后不占窗口。
+     */
+    private fun syncEffectWindowToPet(updateWindow: Boolean) {
+        val pParams = petParams ?: return
+        val eView = effectView ?: return
+        val eParams = effectParams ?: return
+
+        val clamped = currentPetScale.coerceIn(0.5f, 2.0f)
+        val extraTop = (dp(EFFECT_EXTRA_TOP_DP) * clamped).roundToInt()
+        val extraSide = (dp(EFFECT_EXTRA_SIDE_DP) * clamped).roundToInt()
+        val bodyTopInset = (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
+        val bodySideInset = (pParams.width * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
+
+        eParams.width = pParams.width + extraSide * 2
+        eParams.height = pParams.height + extraTop
+        eParams.x = pParams.x - extraSide
+        eParams.y = pParams.y - extraTop
+
+        eView.setBodyInsets(
+            topInset = extraTop + bodyTopInset,
+            sideInset = extraSide + bodySideInset
+        )
+
+        if (updateWindow && isEffectWindowAttached && eView.isAttachedToWindow) {
+            safeUpdateViewLayout(eView, eParams)
+        }
+    }
+
+    /**
+     * 将透明触控热区窗实时锚定到视觉渲染窗的小人可视身体中心，杜绝两窗错位。
+     */
+    private fun syncTouchWindowToPet(updateWindow: Boolean) {
+        val pView = petView ?: return
+        val pParams = petParams ?: return
+        val tView = touchView ?: return
+        val tParams = touchParams ?: return
+
+        val (tw, th) = computeTouchSizePx(currentPetScale, pParams.width, pParams.height)
+        val topInset = pView.getTopEffectInsetPx().takeIf { it > 0 }
+            ?: (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
+        val bottomInset = pView.getBottomEffectInsetPx().takeIf { it > 0 }
+            ?: (pParams.height * PetAvatarView.BOTTOM_BODY_MARGIN_RATIO).roundToInt()
+
+        val bodyCenterX = pParams.width / 2
+        val bodyCenterY = (topInset + (pParams.height - bottomInset)) / 2
+
+        tParams.width = tw
+        tParams.height = th
+        tParams.x = pParams.x + bodyCenterX - tw / 2
+        tParams.y = pParams.y + bodyCenterY - th / 2
+
+        if (updateWindow) {
+            safeUpdateViewLayout(tView, tParams)
+        }
     }
 
     private fun applyPetScaleToOverlay(scale: Float) {
@@ -732,6 +954,8 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
         clampPetPosition(updateWindow = false)
         safeUpdateViewLayout(view, params)
+        syncEffectWindowToPet(updateWindow = true)
+        syncTouchWindowToPet(updateWindow = true)
         persistPetPosition(params)
         if (bubbleView != null) {
             repositionBubble()
@@ -765,7 +989,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     private fun computeDefaultPetPosition(overlayW: Int, overlayH: Int): Pair<Int, Int> {
         val safeBounds = getSafeScreenBounds()
-        val approxSideInset = (overlayW * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+        val approxSideInset = (overlayW * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
         val defX = (safeBounds.right - overlayW + approxSideInset / 2 - dp(6)).coerceAtLeast(safeBounds.left)
         val defY = safeBounds.top + ((safeBounds.height() - overlayH) * 0.40f).roundToInt()
         return Pair(defX, defY)
@@ -786,6 +1010,18 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createAndAttachPetView() {
+        // Clean up any partial state before attaching the paired windows
+        touchView?.let { safeRemoveView(it) }
+        touchView = null
+        touchParams = null
+        effectView?.resetToIdleImmediate()
+        detachEffectWindow()
+        effectView = null
+        effectParams = null
+        petView?.let { safeRemoveView(it) }
+        petView = null
+        petParams = null
+
         val (overlayW, overlayH) = computeOverlaySizePx(currentPetScale)
         val fullBounds = getFullScreenBounds()
         val rx = savedPosXRatio
@@ -799,7 +1035,8 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             computeDefaultPetPosition(overlayW, overlayH)
         }
 
-        val params = WindowManager.LayoutParams(
+        // Window 1: Opaque Avatar Body Window (alpha = 1.0f, tightly fits ~80dp body, NO FLAG_NOT_TOUCHABLE)
+        val visualParams = WindowManager.LayoutParams(
             overlayW,
             overlayH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -809,32 +1046,83 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            alpha = 1.0f
             x = initX
             y = initY
         }
 
-        val view = PetAvatarView(this).apply {
+        val visualView = PetAvatarView(this).apply {
+            alpha = 1.0f
             setDarkTheme(isDarkTheme)
             setSkin(currentSkin)
         }
 
+        // Window 2: On-demand Pass-Through Effect Overlay (••• / sparkles / notes / shock / waves)
+        // Attached via addView only while non-idle & visible, detached via removeViewImmediate on idle.
+        val clampedScale = currentPetScale.coerceIn(0.5f, 2.0f)
+        val extraTop = (dp(EFFECT_EXTRA_TOP_DP) * clampedScale).roundToInt()
+        val extraSide = (dp(EFFECT_EXTRA_SIDE_DP) * clampedScale).roundToInt()
+        val fxParams = WindowManager.LayoutParams(
+            overlayW + extraSide * 2,
+            overlayH + extraTop,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            alpha = 1.0f
+            x = initX - extraSide
+            y = initY - extraTop
+        }
+
+        val fxView = PetEffectOverlay(this).apply {
+            setDarkTheme(isDarkTheme)
+            onIdleReached = {
+                if (effectView === this && currentMood == "idle") {
+                    detachEffectWindow()
+                }
+            }
+        }
+
+        // Window 3: Compact Transparent Touch Hitbox Window (~90% of visual body, min 48dp)
+        val (touchW, touchH) = computeTouchSizePx(currentPetScale, overlayW, overlayH)
+        val hitboxParams = WindowManager.LayoutParams(
+            touchW,
+            touchH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            alpha = 1.0f
+            x = initX + (overlayW - touchW) / 2
+            y = initY + (overlayH - touchH) / 2
+        }
+
+        val hitboxView = PetTouchHitboxView(this)
+
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        var startX = 0
-        var startY = 0
+        var startPetX = 0
+        var startPetY = 0
         var touchDownRawX = 0f
         var touchDownRawY = 0f
         var isDragging = false
 
-        view.setOnTouchListener { v, event ->
+        hitboxView.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
+                    startPetX = visualParams.x
+                    startPetY = visualParams.y
                     touchDownRawX = event.rawX
                     touchDownRawY = event.rawY
                     isDragging = false
                     triggerTouchHaptic(v)
-                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.PRESSED)
+                    visualView.setTouchInteractionState(PetAvatarView.TouchInteractionState.PRESSED)
                     true
                 }
 
@@ -845,13 +1133,15 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                         isDragging = true
                         cancelPendingSingleTap()
                         hideQuickMenu()
-                        view.setTouchInteractionState(PetAvatarView.TouchInteractionState.DRAGGING)
+                        visualView.setTouchInteractionState(PetAvatarView.TouchInteractionState.DRAGGING)
                     }
                     if (isDragging) {
-                        params.x = (startX + dx).roundToInt()
-                        params.y = (startY + dy).roundToInt()
+                        visualParams.x = (startPetX + dx).roundToInt()
+                        visualParams.y = (startPetY + dy).roundToInt()
                         clampPetPosition(updateWindow = false)
-                        safeUpdateViewLayout(view, params)
+                        safeUpdateViewLayout(visualView, visualParams)
+                        syncEffectWindowToPet(updateWindow = true)
+                        syncTouchWindowToPet(updateWindow = true)
                         if (bubbleView != null) {
                             repositionBubble()
                         }
@@ -860,10 +1150,10 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
+                    visualView.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
                     if (isDragging) {
                         clampPetPosition(updateWindow = true)
-                        persistPetPosition(params)
+                        persistPetPosition(visualParams)
                         if (bubbleView != null) {
                             repositionBubble()
                         }
@@ -875,10 +1165,10 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    view.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
+                    visualView.setTouchInteractionState(PetAvatarView.TouchInteractionState.IDLE)
                     if (isDragging) {
                         clampPetPosition(updateWindow = true)
-                        persistPetPosition(params)
+                        persistPetPosition(visualParams)
                     }
                     isDragging = false
                     true
@@ -888,14 +1178,34 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             }
         }
 
-        petView = view
-        petParams = params
+        petView = visualView
+        petParams = visualParams
+        effectView = fxView
+        effectParams = fxParams
+        isEffectWindowAttached = false
+        touchView = hitboxView
+        touchParams = hitboxParams
         clampPetPosition(updateWindow = false)
+        syncEffectWindowToPet(updateWindow = false)
+        syncTouchWindowToPet(updateWindow = false)
         try {
-            windowManager.addView(view, params)
+            windowManager.addView(visualView, visualParams)
+            windowManager.addView(hitboxView, hitboxParams)
+            if (isPetVisible && currentMood != "idle") {
+                attachOrUpdateEffectWindow()
+                visualView.setMood(currentMood)
+                fxView.setMood(currentMood)
+            }
         } catch (_: Exception) {
+            safeRemoveView(hitboxView)
+            detachEffectWindow()
+            safeRemoveView(visualView)
             petView = null
             petParams = null
+            effectView = null
+            effectParams = null
+            touchView = null
+            touchParams = null
         }
     }
 
@@ -996,21 +1306,22 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             elevation = dp(8).toFloat()
         }
 
+        val s = AppI18n.current
         val isAutoWatching = app.watchCoordinator.isAutoWatchEnabled()
         val isBusyNow = app.watchCoordinator.isBusy()
         val pauseOrResumeLabel = when {
-            isAutoWatching -> "⏸️ 暂停看屏"
-            isBusyNow -> "⏹️ 停止思考/说话"
-            else -> "▶️ 开启看屏"
+            isAutoWatching -> s.menuPauseWatch
+            isBusyNow -> s.menuStopBusy
+            else -> s.menuStartWatch
         }
-        val voiceToggleLabel = if (isTtsEnabled) "🔊 语音" else "🔇 仅气泡"
+        val voiceToggleLabel = if (isTtsEnabled) s.menuVoiceOn else s.menuBubbleOnly
 
         val items = listOf(
-            "💬 对话" to {
+            s.menuChat to {
                 hideQuickMenu()
                 startActivity(QuickChatActivity.createIntent(this))
             },
-            "👀 吐槽" to {
+            s.menuRoast to {
                 hideQuickMenu()
                 triggerImmediateRoastFlow()
             },
@@ -1039,19 +1350,20 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 serviceScope.launch {
                     app.settingsRepository.setTtsEnabled(nextEnabled)
                 }
-                val modeTip = if (nextEnabled) "已开启语音播报模式" else "已切换为仅气泡静音模式"
-                AppLogger.tts("胶囊菜单切换：$modeTip")
+                val cur = AppI18n.current
+                val modeTip = if (nextEnabled) cur.modeVoiceOnNotice else cur.modeBubbleOnlyNotice
+                AppLogger.tts("胶囊菜单切换：${if (nextEnabled) "已开启语音播报模式" else "已切换为仅气泡静音模式"}")
                 app.petRuntimeState.postNotice(modeTip)
                 hideQuickMenu()
             },
-            "⚙️ 打开后台" to {
+            s.menuOpenApp to {
                 hideQuickMenu()
                 val intent = Intent(this, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 }
                 startActivity(intent)
             },
-            "🙈 隐藏进通知栏" to {
+            s.menuHideToNotif to {
                 hidePetToNotification()
             }
         )
@@ -1078,8 +1390,9 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             container.addView(btn, lp)
         }
 
+        val maxMenuWidthDp = if (AppI18n.currentLanguage.isEnglish) 215 else 190
         container.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(185), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dp(maxMenuWidthDp), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(dp(420), View.MeasureSpec.AT_MOST)
         )
         val menuW = container.measuredWidth
@@ -1087,7 +1400,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val safe = getSafeScreenBounds()
         val gap = dp(6)
         val sideInset = petView?.getSideEffectInsetPx()?.takeIf { it > 0 }
-            ?: (pParams.width * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (pParams.width * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
         // Clamp visible pet body edges to safe screen bounds so menu stays cleanly inside screen when pet is tucked off-edge
         val visibleBodyLeft = (pParams.x + sideInset).coerceIn(safe.left, safe.right)
         val visibleBodyRight = (pParams.x + pParams.width - sideInset).coerceIn(safe.left, safe.right)
@@ -1187,12 +1500,12 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 if (simpleSpeakSeq != mySpeakToken) return@speak
                 app.petRuntimeState.setLastBubbleText(cleanText)
                 showBubble(cleanText)
-                petView?.setMood("talk")
+                applyPetMood("talk")
                 app.petRuntimeState.setSpeaking(effectiveTtsEnabled)
             },
             onComplete = {
                 if (simpleSpeakSeq != mySpeakToken) return@speak
-                petView?.setMood("idle")
+                applyPetMood("idle")
                 app.petRuntimeState.setSpeaking(false)
                 if (effectiveTtsEnabled) {
                     scheduleBubbleAutoHideInternal()
@@ -1202,14 +1515,14 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             },
             onError = { err ->
                 if (simpleSpeakSeq != mySpeakToken) return@speak
-                petView?.setMood("idle")
-                app.petRuntimeState.postNotice("语音测试异常（已降级冒泡）：${err.take(70)}")
+                applyPetMood("idle")
+                app.petRuntimeState.postNotice(AppI18n.current.noticeTtsTestFallbackFmt(err.take(70)))
             }
         )
 
         // Show bouncing • • • thinking/synthesizing indicator while waiting for remote OpenAI TTS
         if (effectiveTtsEnabled && effectiveIsOpenAi && app.ttsManager.state.value.isSynthesizing) {
-            petView?.setMood("think")
+            applyPetMood("think")
         }
     }
 
@@ -1306,15 +1619,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val bh = tv.measuredHeight
         val gap = dp(6)
         val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
-            ?: (pParams.height * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
+        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * currentPetScale.coerceIn(0.5f, 2.0f)).roundToInt()
 
         // Clamp horizontal anchor to visible screen so bubble stays cleanly flush against edge when pet hides off-screen
         val visibleAnchorX = (pParams.x + pParams.width / 2).coerceIn(safe.left, safe.right)
         val desiredX = visibleAnchorX - bw / 2
         val clampedX = desiredX.coerceIn(safe.left, (safe.right - bw).coerceAtLeast(safe.left))
 
-        // Anchor bubble cleanly near the pet's visible head, strictly inside safe visible bounds
-        val headAnchorY = (pParams.y + (topInset * 0.55f).roundToInt()).coerceIn(safe.top, safe.bottom)
+        // Anchor bubble cleanly above the pet's visible head & effect zone, strictly inside safe visible bounds
+        val headAnchorY = (pParams.y + topInset - (extraTopPx * 0.65f).roundToInt()).coerceIn(safe.top, safe.bottom)
         val bodyBottomY = (pParams.y + pParams.height).coerceIn(safe.top, safe.bottom)
         val aboveY = headAnchorY - bh - gap
         val belowY = bodyBottomY + gap
@@ -1410,7 +1724,8 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
         val pParams = petParams ?: return
         val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
-            ?: (pParams.height * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
+        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * currentPetScale.coerceIn(0.5f, 2.0f)).roundToInt()
 
         val bView = bubbleView
         val bParams = bubbleParams
@@ -1425,7 +1740,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val desiredAboveY = if (hasVisibleBubble) {
             bParams!!.y - th - gap
         } else {
-            (pParams.y + (topInset * 0.55f).roundToInt()) - th - gap
+            (pParams.y + topInset - (extraTopPx * 0.65f).roundToInt()) - th - gap
         }
         val belowPetY = pParams.y + pParams.height + gap
         val ty = when {
@@ -1520,11 +1835,11 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val w = params.width
         val h = params.height
         val sideInset = view.getSideEffectInsetPx().takeIf { it > 0 }
-            ?: (w * PetAvatarView.SIDE_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (w * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
         val topInset = view.getTopEffectInsetPx().takeIf { it > 0 }
-            ?: (h * PetAvatarView.TOP_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (h * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
         val bottomInset = view.getBottomEffectInsetPx().takeIf { it > 0 }
-            ?: (h * PetAvatarView.BOTTOM_EFFECT_MARGIN_RATIO).roundToInt()
+            ?: (h * PetAvatarView.BOTTOM_BODY_MARGIN_RATIO).roundToInt()
 
         val bodyW = (w - sideInset * 2).coerceAtLeast(dp(36))
         val bodyH = (h - topInset - bottomInset).coerceAtLeast(dp(36))
@@ -1546,6 +1861,11 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         params.y = params.y.coerceIn(minY, maxY)
         if (updateWindow) {
             safeUpdateViewLayout(view, params)
+            syncEffectWindowToPet(updateWindow = true)
+            syncTouchWindowToPet(updateWindow = true)
+        } else {
+            syncEffectWindowToPet(updateWindow = false)
+            syncTouchWindowToPet(updateWindow = false)
         }
     }
 
@@ -1605,6 +1925,13 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         hideQuickMenu()
         hideTipImmediate()
         hideBubbleImmediate()
+        touchView?.let { safeRemoveView(it) }
+        touchView = null
+        touchParams = null
+        effectView?.resetToIdleImmediate()
+        detachEffectWindow()
+        effectView = null
+        effectParams = null
         petView?.let { safeRemoveView(it) }
         petView = null
         petParams = null
@@ -1623,6 +1950,42 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             if (view.isAttachedToWindow) {
                 windowManager.removeViewImmediate(view)
             }
+        }
+    }
+
+    /**
+     * 独立透明触控热区视图：
+     * - 仅覆盖小人可视身体中央 ~90% 区域（保底 >= 48dp），外围空白完全交给底层 App；
+     * - Android 10+ (API 29+) 自动申报侧滑返回防误触排除区（高度上限 <= 190dp 规避系统 200dp 限制）。
+     */
+    private class PetTouchHitboxView(context: Context) : View(context) {
+        init {
+            setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "AIpet"
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            val w = right - left
+            val h = bottom - top
+            if (w <= 0 || h <= 0) return
+
+            val maxExclHeightPx = (190f * resources.displayMetrics.density).roundToInt()
+            val exclTop: Int
+            val exclBottom: Int
+            if (h <= maxExclHeightPx) {
+                exclTop = 0
+                exclBottom = h
+            } else {
+                val centerY = h / 2
+                exclTop = (centerY - maxExclHeightPx / 2).coerceAtLeast(0)
+                exclBottom = (exclTop + maxExclHeightPx).coerceAtMost(h)
+            }
+            ViewCompat.setSystemGestureExclusionRects(
+                this,
+                listOf(Rect(0, exclTop, w, exclBottom))
+            )
         }
     }
 }

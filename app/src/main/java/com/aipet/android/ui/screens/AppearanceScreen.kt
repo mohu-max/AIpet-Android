@@ -66,6 +66,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.aipet.android.overlay.DefaultPetCanvasView
 import com.aipet.android.skin.PetSkinItem
+import com.aipet.android.ui.i18n.LocalStrings
 import com.aipet.android.ui.theme.StatusRed
 import com.aipet.android.ui.theme.StatusRedDark
 import kotlin.math.roundToInt
@@ -84,6 +85,7 @@ fun AppearanceScreen(
     onResetPosition: () -> Unit
 ) {
     val context = LocalContext.current
+    val s = LocalStrings.current
     val redColor = if (isDarkTheme) StatusRedDark else StatusRed
 
     var pendingDeleteSkin by remember { mutableStateOf<PetSkinItem?>(null) }
@@ -144,12 +146,12 @@ fun AppearanceScreen(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "小人缩放大小",
+                                    text = s.petScaleTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (isPetRunning) "拖动滑块桌面小人实时同步缩放" else "启动悬浮桌宠后可实时预览缩放效果",
+                                    text = if (isPetRunning) s.petScaleRunningDesc else s.petScaleStoppedDesc,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -182,7 +184,7 @@ fun AppearanceScreen(
                     )
 
                     Text(
-                        text = "50% ~ 200% · 支持小人半藏贴边，头顶气泡与防自拍遮罩自动适配",
+                        text = s.petScaleHint,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -205,7 +207,7 @@ fun AppearanceScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text("重置 100%", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Text(s.resetScale100, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
 
                         OutlinedButton(
@@ -220,7 +222,7 @@ fun AppearanceScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text("复位小人位置", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Text(s.resetPetPos, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
                     }
                 }
@@ -261,12 +263,12 @@ fun AppearanceScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "立绘墙（共 ${skins.size} 套）",
+                                text = s.skinWallTitleFmt(skins.size),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "点击下方任意卡片即可实时热切换桌面小人形象",
+                                text = s.skinWallSubtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -277,7 +279,7 @@ fun AppearanceScreen(
                         onClick = {
                             Toast.makeText(
                                 context,
-                                "仅支持选择 PNG / GIF / WebP，JPG 等其他格式不可选",
+                                s.importSkinToast,
                                 Toast.LENGTH_LONG
                             ).show()
                             skinPickerLauncher.launch(arrayOf("image/png", "image/gif", "image/webp"))
@@ -295,7 +297,7 @@ fun AppearanceScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "导入立绘",
+                            text = s.importSkinBtn,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -303,7 +305,7 @@ fun AppearanceScreen(
                     }
 
                     Text(
-                        text = "仅支持 PNG / GIF / WebP 格式，相册中其他格式（如 JPG）将显示为灰色不可选",
+                        text = s.importSkinFormatHint,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -336,7 +338,7 @@ fun AppearanceScreen(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
             ) {
                 Text(
-                    text = "提示：导入的立绘会自动安全复制到 App 私有目录（filesDir/skins/），重启手机后依然有效。静态 PNG 自动保留柔和呼吸与说话弹跳动效，GIF/WebP 动图流畅循环播放。",
+                    text = s.skinTipFooter,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(14.dp)
@@ -350,9 +352,9 @@ fun AppearanceScreen(
     if (targetDelete != null) {
         AlertDialog(
             onDismissRequest = { pendingDeleteSkin = null },
-            title = { Text("删除立绘") },
+            title = { Text(s.deleteSkinTitle) },
             text = {
-                Text("确定要删除自定义立绘「${targetDelete.displayName}」吗？删除后将从 App 私有目录移除。")
+                Text(s.deleteSkinConfirmFmt(s.skinDisplayName(targetDelete)))
             },
             confirmButton = {
                 TextButton(
@@ -361,12 +363,12 @@ fun AppearanceScreen(
                         onDeleteSkin(targetDelete)
                     }
                 ) {
-                    Text("确认删除", color = redColor, fontWeight = FontWeight.Bold)
+                    Text(s.confirmDelete, color = redColor, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteSkin = null }) {
-                    Text("取消")
+                    Text(s.cancel)
                 }
             }
         )
@@ -383,6 +385,9 @@ private fun SkinGridCard(
     onRequestDelete: () -> Unit
 ) {
     val context = LocalContext.current
+    val s = LocalStrings.current
+    val localizedName = s.skinDisplayName(skin)
+    val localizedTag = s.skinFormatTag(skin)
 
     // Clean unified card container: subtle 6% primary tint over surface when selected, NO white-box-in-gray-box clash
     val cardContainerColor = if (isSelected) {
@@ -440,7 +445,7 @@ private fun SkinGridCard(
                             .data(imageModel)
                             .crossfade(false)
                             .build(),
-                        contentDescription = skin.displayName,
+                        contentDescription = localizedName,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -448,7 +453,7 @@ private fun SkinGridCard(
                     )
                 }
 
-                // Active "✓ 使用中" pill badge (top-left)
+                // Active pill badge (top-left)
                 if (isSelected) {
                     Surface(
                         modifier = Modifier
@@ -469,7 +474,7 @@ private fun SkinGridCard(
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = "使用中",
+                                text = s.skinInUse,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimary,
                                 fontWeight = FontWeight.Bold
@@ -494,7 +499,7 @@ private fun SkinGridCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除立绘",
+                                contentDescription = s.deleteSkinDesc,
                                 tint = redColor,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -510,7 +515,7 @@ private fun SkinGridCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = skin.displayName,
+                    text = localizedName,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -523,7 +528,7 @@ private fun SkinGridCard(
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                 ) {
                     Text(
-                        text = skin.formatTag,
+                        text = localizedTag,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
