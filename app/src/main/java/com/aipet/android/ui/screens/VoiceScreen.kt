@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -76,6 +77,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -130,6 +132,7 @@ fun VoiceScreen(
         speed: Float,
         format: String,
         instructions: String,
+        timeoutSec: Int,
         onSaved: (() -> Unit)?
     ) -> Unit,
     onSwitchOpenAiChannel: (String) -> Unit,
@@ -169,12 +172,19 @@ fun VoiceScreen(
     var openAiInstructions by remember(voiceSettings.activeChannelName, voiceSettings.openAiInstructions) {
         mutableStateOf(voiceSettings.openAiInstructions)
     }
+    var openAiTimeoutInput by remember(voiceSettings.activeChannelName, voiceSettings.openAiTimeoutSec) {
+        mutableStateOf(voiceSettings.openAiTimeoutSec.toString())
+    }
+
+    val resolvedOpenAiTimeoutSec = (openAiTimeoutInput.trim().toIntOrNull() ?: voiceSettings.openAiTimeoutSec)
+        .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
 
     val isOpenAiDirty = remember(
         voiceSettings.backend,
-        openAiBaseUrl, openAiApiKey, openAiModel, openAiVoice, openAiSpeed, openAiFormat, openAiInstructions,
+        openAiBaseUrl, openAiApiKey, openAiModel, openAiVoice, openAiSpeed, openAiFormat, openAiInstructions, openAiTimeoutInput,
         voiceSettings
     ) {
+        val parsedTimeout = openAiTimeoutInput.trim().toIntOrNull()
         voiceSettings.backend == TtsBackend.OPENAI && (
             openAiBaseUrl.trim() != voiceSettings.openAiBaseUrl.trim() ||
                 openAiApiKey.trim() != voiceSettings.openAiApiKey.trim() ||
@@ -182,7 +192,8 @@ fun VoiceScreen(
                 openAiVoice.trim() != voiceSettings.openAiVoice.trim() ||
                 abs(openAiSpeed - voiceSettings.openAiSpeed) > 0.001f ||
                 openAiFormat != voiceSettings.openAiFormat ||
-                openAiInstructions.trim() != voiceSettings.openAiInstructions.trim()
+                openAiInstructions.trim() != voiceSettings.openAiInstructions.trim() ||
+                parsedTimeout != voiceSettings.openAiTimeoutSec
             )
     }
 
@@ -194,6 +205,7 @@ fun VoiceScreen(
         openAiSpeed = voiceSettings.openAiSpeed
         openAiFormat = voiceSettings.openAiFormat
         openAiInstructions = voiceSettings.openAiInstructions
+        openAiTimeoutInput = voiceSettings.openAiTimeoutSec.toString()
     }
 
     DisposableEffect(Unit) {
@@ -206,6 +218,9 @@ fun VoiceScreen(
         unsavedGuard.sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName)
         unsavedGuard.isDirtyProvider = { isOpenAiDirty }
         unsavedGuard.saveAction = { onSaved ->
+            val clampedTimeout = (openAiTimeoutInput.trim().toIntOrNull() ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+            openAiTimeoutInput = clampedTimeout.toString()
             onSaveOpenAiChannel(
                 voiceSettings.activeChannelName,
                 openAiBaseUrl,
@@ -215,6 +230,7 @@ fun VoiceScreen(
                 openAiSpeed,
                 openAiFormat,
                 openAiInstructions,
+                clampedTimeout,
                 onSaved
             )
         }
@@ -248,7 +264,8 @@ fun VoiceScreen(
         openAiVoice = openAiVoice.trim(),
         openAiSpeed = openAiSpeed,
         openAiFormat = openAiFormat,
-        openAiInstructions = openAiInstructions
+        openAiInstructions = openAiInstructions,
+        openAiTimeoutSec = resolvedOpenAiTimeoutSec
     )
 
     val selectedSystemEngineLabel = ttsState.engines
@@ -685,6 +702,9 @@ fun VoiceScreen(
                         ) {
                             Button(
                                 onClick = {
+                                    val clampedTimeout = (openAiTimeoutInput.trim().toIntOrNull() ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                                        .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                                    openAiTimeoutInput = clampedTimeout.toString()
                                     onSaveOpenAiChannel(
                                         voiceSettings.activeChannelName,
                                         openAiBaseUrl,
@@ -694,6 +714,7 @@ fun VoiceScreen(
                                         openAiSpeed,
                                         openAiFormat,
                                         openAiInstructions,
+                                        clampedTimeout,
                                         null
                                     )
                                 },
@@ -1001,6 +1022,25 @@ fun VoiceScreen(
                             maxLines = 4,
                             shape = RoundedCornerShape(14.dp)
                         )
+
+                        // Request Timeout (seconds, default 180s, 10~600s)
+                        val parsedTtsTimeout = openAiTimeoutInput.trim().toIntOrNull()
+                        val isTtsTimeoutOutOfRange = parsedTtsTimeout == null ||
+                            parsedTtsTimeout !in OpenAiTtsChannel.MIN_TIMEOUT_SEC..OpenAiTtsChannel.MAX_TIMEOUT_SEC
+                        OutlinedTextField(
+                            value = openAiTimeoutInput,
+                            onValueChange = { raw ->
+                                openAiTimeoutInput = raw.filter { it.isDigit() }.take(3)
+                            },
+                            label = { Text(s.ttsTimeoutLabel) },
+                            placeholder = { Text(OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC.toString()) },
+                            supportingText = { Text(s.ttsTimeoutSupporting) },
+                            isError = openAiTimeoutInput.isNotEmpty() && isTtsTimeoutOutOfRange,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        )
                     }
                 }
             }
@@ -1133,6 +1173,9 @@ fun VoiceScreen(
             onDismiss = { showSaveAsDialog = false },
             onConfirm = { newName ->
                 showSaveAsDialog = false
+                val clampedTimeout = (openAiTimeoutInput.trim().toIntOrNull() ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                    .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                openAiTimeoutInput = clampedTimeout.toString()
                 onSaveOpenAiChannel(
                     newName,
                     openAiBaseUrl,
@@ -1142,6 +1185,7 @@ fun VoiceScreen(
                     openAiSpeed,
                     openAiFormat,
                     openAiInstructions,
+                    clampedTimeout,
                     null
                 )
             }
@@ -1154,6 +1198,9 @@ fun VoiceScreen(
             sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingChannelSwitch = null
+                val clampedTimeout = (openAiTimeoutInput.trim().toIntOrNull() ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                    .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                openAiTimeoutInput = clampedTimeout.toString()
                 onSaveOpenAiChannel(
                     voiceSettings.activeChannelName,
                     openAiBaseUrl,
@@ -1162,7 +1209,8 @@ fun VoiceScreen(
                     openAiVoice,
                     openAiSpeed,
                     openAiFormat,
-                    openAiInstructions
+                    openAiInstructions,
+                    clampedTimeout
                 ) {
                     onSwitchOpenAiChannel(targetChannel)
                 }
@@ -1182,6 +1230,9 @@ fun VoiceScreen(
             sectionName = s.voiceChannelGuardFmt(voiceSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingBackendSwitch = null
+                val clampedTimeout = (openAiTimeoutInput.trim().toIntOrNull() ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                    .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                openAiTimeoutInput = clampedTimeout.toString()
                 onSaveOpenAiChannel(
                     voiceSettings.activeChannelName,
                     openAiBaseUrl,
@@ -1190,7 +1241,8 @@ fun VoiceScreen(
                     openAiVoice,
                     openAiSpeed,
                     openAiFormat,
-                    openAiInstructions
+                    openAiInstructions,
+                    clampedTimeout
                 ) {
                     onSelectBackend(targetBackend)
                 }

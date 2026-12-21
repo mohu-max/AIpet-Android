@@ -318,7 +318,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                     petState = petState,
                     modelFetchState = modelFetchState,
                     unsavedGuard = unsavedGuard,
-                    onSaveChannel = { name, url, key, model, temp, disableThinking, effort, onSaved ->
+                    onSaveChannel = { name, url, key, model, temp, disableThinking, effort, timeoutSec, onSaved ->
                         viewModel.saveBrainChannel(
                             channelName = name,
                             baseUrl = url,
@@ -327,6 +327,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                             temperature = temp,
                             disableThinking = disableThinking,
                             reasoningEffort = effort,
+                            timeoutSec = timeoutSec,
                             onResult = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             },
@@ -413,7 +414,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                     onSelectSystemVoice = { viewModel.selectTtsVoice(it) },
                     onSystemSpeechRateChange = { viewModel.updateSpeechRate(it) },
                     onRefreshSystemTts = { viewModel.refreshTts() },
-                    onSaveOpenAiChannel = { name, url, key, model, voice, speed, fmt, instructions, onSaved ->
+                    onSaveOpenAiChannel = { name, url, key, model, voice, speed, fmt, instructions, timeoutSec, onSaved ->
                         viewModel.saveOpenAiTtsChannel(
                             channelName = name,
                             baseUrl = url,
@@ -423,6 +424,7 @@ fun AiPetApp(viewModel: MainViewModel) {
                             speed = speed,
                             responseFormat = fmt,
                             instructions = instructions,
+                            timeoutSec = timeoutSec,
                             onResult = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             },

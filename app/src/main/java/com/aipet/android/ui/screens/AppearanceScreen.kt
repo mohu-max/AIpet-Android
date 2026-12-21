@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.aipet.android.data.AppSettings
 import com.aipet.android.overlay.DefaultPetCanvasView
 import com.aipet.android.skin.PetSkinItem
 import com.aipet.android.ui.i18n.LocalStrings
@@ -98,7 +99,7 @@ fun AppearanceScreen(
         }
     }
 
-    val scalePercent = (petScale * 100f).roundToInt().coerceIn(50, 200)
+    val scalePercent = (petScale * 100f).roundToInt().coerceIn(50, 400)
 
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -175,12 +176,12 @@ fun AppearanceScreen(
                     }
 
                     Slider(
-                        value = petScale.coerceIn(0.5f, 2.0f),
+                        value = petScale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE),
                         onValueChange = { raw ->
                             val snapped = (raw * 20f).roundToInt() / 20f
                             onScaleChange(snapped)
                         },
-                        valueRange = 0.5f..2.0f
+                        valueRange = AppSettings.MIN_PET_SCALE..AppSettings.MAX_PET_SCALE
                     )
 
                     Text(

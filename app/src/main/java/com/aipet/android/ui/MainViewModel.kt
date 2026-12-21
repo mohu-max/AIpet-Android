@@ -179,6 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         temperature: Float,
         disableThinking: Boolean,
         reasoningEffort: String,
+        timeoutSec: Int,
         onResult: (String) -> Unit,
         onSaved: (() -> Unit)? = null
     ) {
@@ -195,9 +196,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 model = model,
                 temperature = temperature,
                 disableThinking = disableThinking,
-                reasoningEffort = reasoningEffort
+                reasoningEffort = reasoningEffort,
+                timeoutSec = timeoutSec
             )
-            AppLogger.i("已保存大脑渠道「$clean」（model=${model.trim()}）")
+            AppLogger.i("已保存大脑渠道「$clean」（model=${model.trim()}, timeout=${timeoutSec}s）")
             onResult(AppI18n.current.noticeChannelSavedFmt(clean))
             onSaved?.invoke()
         }
@@ -437,6 +439,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speed: Float,
         responseFormat: String,
         instructions: String,
+        timeoutSec: Int,
         onResult: (String) -> Unit,
         onSaved: (() -> Unit)? = null
     ) {
@@ -454,9 +457,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 voice = voice,
                 speed = speed,
                 responseFormat = responseFormat,
-                instructions = instructions
+                instructions = instructions,
+                timeoutSec = timeoutSec
             )
-            AppLogger.tts("已保存 OpenAI TTS 渠道「$clean」（model=${model.trim()}, voice=${voice.trim()}）")
+            AppLogger.tts("已保存 OpenAI TTS 渠道「$clean」（model=${model.trim()}, voice=${voice.trim()}, timeout=${timeoutSec}s）")
             onResult(AppI18n.current.noticeVoiceChannelSavedFmt(clean))
             onSaved?.invoke()
         }
@@ -667,7 +671,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePetScale(scale: Float) {
-        val clamped = scale.coerceIn(0.5f, 2.0f)
+        val clamped = scale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
         viewModelScope.launch {
             settingsRepository.setPetScale(clamped)
         }

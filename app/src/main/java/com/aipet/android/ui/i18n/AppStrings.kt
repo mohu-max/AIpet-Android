@@ -134,6 +134,8 @@ interface AppStrings {
     val effortLow: String
     val effortMedium: String
     val effortHigh: String
+    val brainTimeoutLabel: String
+    val brainTimeoutSupporting: String
     val watchLoopTitle: String
     val watchLoopSummaryFmt: (Int, String, String) -> String
     val memSummaryUnlimitedFmt: (Int) -> String
@@ -218,6 +220,8 @@ interface AppStrings {
     val instructionsLabel: String
     val instructionsPlaceholder: String
     val instructionsSupporting: String
+    val ttsTimeoutLabel: String
+    val ttsTimeoutSupporting: String
     val voiceTestTitle: String
     val statusSynthesizing: String
     val statusSpeaking: String
@@ -323,13 +327,20 @@ interface AppStrings {
     val menuHideToNotif: String
     val notifTitle: String
     val notifHiddenText: String
+    val notifHiddenWatchingText: String
+    val notifHiddenWatchingWithErrorFmt: (String) -> String
+    val notifHiddenTtsErrorFmt: (String) -> String
     val notifReadyText: String
     val notifActionHide: String
     val notifActionShow: String
+    val notifActionPauseWatch: String
+    val notifActionResumeWatch: String
     val notifActionStop: String
     val notifCircuitBreakerTitle: String
     val modeVoiceOnNotice: String
     val modeBubbleOnlyNotice: String
+    val noticeHiddenSilentPaused: String
+    val noticeHiddenVoiceStealth: String
 
     // WatchCoordinator & Runtime Notices
     val watchDetailWatchingFmt: (Int) -> String
@@ -589,11 +600,13 @@ object ZhStrings : AppStrings {
     override val temperatureLabel = "随机度 Temperature"
     override val disableThinkingTitle = "关闭思考模式（适配 DeepSeek）"
     override val disableThinkingOnDesc = "请求附带 thinking=disabled，响应更快；不支持该字段的渠道遇 400 自动降级重试"
-    override val disableThinkingOffDesc = "已开启深度思考：自动放开 max_tokens 并拉长超时至 75s+"
+    override val disableThinkingOffDesc = "已开启深度思考：自动放开 max_tokens，如思考较慢可调大下方请求超时"
     override val reasoningEffortLabel = "思考强度（reasoning_effort）"
     override val effortLow = "低 (low)"
     override val effortMedium = "中 (medium)"
     override val effortHigh = "高 (high)"
+    override val brainTimeoutLabel = "请求超时 (秒)"
+    override val brainTimeoutSupporting = "默认 60 秒，允许范围 10 ~ 600 秒（同步联动看门狗与保活锁上限）"
     override val watchLoopTitle = "看屏循环与画面变化检测"
     override val watchLoopSummaryFmt: (Int, String, String) -> String = { sec, threshold, mem -> "每 ${sec}s · 阈值 $threshold · $mem" }
     override val memSummaryUnlimitedFmt: (Int) -> String = { count -> "记忆 $count 轮 (无限制)" }
@@ -677,7 +690,9 @@ object ZhStrings : AppStrings {
     override val mp3FormatLabel = "MP3（默认/省流量）"
     override val instructionsLabel = "情绪指令模板 instructions（可选）"
     override val instructionsPlaceholder = "留空不传；填 {emotion} 自动替换 VLM 语气词，如：请用{emotion}的语气朗读"
-    override val instructionsSupporting = "读取超时已设为 120 秒（适配本地 CosyVoice 3 微调模型切换加载）；若接口返回 400/422 将自动移除 instructions 重试一次。"
+    override val instructionsSupporting = "若接口返回 400/422 将自动移除 instructions 重试一次。"
+    override val ttsTimeoutLabel = "请求超时 (秒)"
+    override val ttsTimeoutSupporting = "默认 180 秒，允许范围 10 ~ 600 秒（适配本地模型冷启动与长句合成，自动联动看门狗）"
     override val voiceTestTitle = "发声与桌宠冒泡测试"
     override val statusSynthesizing = "音频合成中..."
     override val statusSpeaking = "播报中..."
@@ -705,7 +720,7 @@ object ZhStrings : AppStrings {
     override val petScaleTitle = "小人缩放大小"
     override val petScaleRunningDesc = "拖动滑块桌面小人实时同步缩放"
     override val petScaleStoppedDesc = "启动悬浮桌宠后可实时预览缩放效果"
-    override val petScaleHint = "50% ~ 200% · 支持小人半藏贴边，头顶气泡与防自拍遮罩自动适配"
+    override val petScaleHint = "50% ~ 400% · 支持小人半藏贴边，头顶气泡与防自拍遮罩自动适配"
     override val resetScale100 = "重置 100%"
     override val resetPetPos = "复位小人位置"
     override val skinWallTitleFmt: (Int) -> String = { n -> "立绘墙（共 $n 套）" }
@@ -783,13 +798,20 @@ object ZhStrings : AppStrings {
     override val menuHideToNotif = "🙈 隐藏进通知栏"
     override val notifTitle = "AIpet 桌宠运行中"
     override val notifHiddenText = "小人已藏进通知栏 · 点击“显示小人”唤回"
+    override val notifHiddenWatchingText = "👀 隐身自动看屏中"
+    override val notifHiddenWatchingWithErrorFmt: (String) -> String = { err -> "👀 隐身自动看屏中 · ⚠️ 语音异常：$err" }
+    override val notifHiddenTtsErrorFmt: (String) -> String = { err -> "⚠️ 后台语音播报异常：$err" }
     override val notifReadyText = "悬浮桌宠已就绪 · 单击菜单 / 双击看屏吐槽"
     override val notifActionHide = "隐藏小人"
     override val notifActionShow = "显示小人"
+    override val notifActionPauseWatch = "暂停看屏"
+    override val notifActionResumeWatch = "恢复看屏"
     override val notifActionStop = "关闭服务"
     override val notifCircuitBreakerTitle = "AIpet 自动看屏已熔断暂停"
     override val modeVoiceOnNotice = "已开启语音播报模式"
     override val modeBubbleOnlyNotice = "已切换为仅气泡静音模式"
+    override val noticeHiddenSilentPaused = "纯气泡静音模式下隐藏小人，已暂停自动看屏（显示小人后自动恢复）"
+    override val noticeHiddenVoiceStealth = "已隐藏小人，进入后台隐身语音看屏模式（可在通知栏随时暂停或唤回）"
 
     // WatchCoordinator & Runtime Notices
     override val watchDetailWatchingFmt: (Int) -> String = { sec -> "自动看屏中 · 每 ${sec}s 检测" }
@@ -1023,11 +1045,13 @@ object EnStrings : AppStrings {
     override val temperatureLabel = "Temperature"
     override val disableThinkingTitle = "Disable Thinking Mode (DeepSeek)"
     override val disableThinkingOnDesc = "Sends thinking=disabled for faster replies; auto-retries without it on HTTP 400"
-    override val disableThinkingOffDesc = "Deep thinking enabled: lifts max_tokens and extends timeout to 75s+"
+    override val disableThinkingOffDesc = "Deep thinking enabled: lifts max_tokens; raise request timeout below if needed"
     override val reasoningEffortLabel = "Reasoning Effort (reasoning_effort)"
     override val effortLow = "Low"
     override val effortMedium = "Medium"
     override val effortHigh = "High"
+    override val brainTimeoutLabel = "Request Timeout (s)"
+    override val brainTimeoutSupporting = "Default 60s, range 10–600s (syncs watchdog & wake-lock timeout)"
     override val watchLoopTitle = "Watch Loop & Frame Diff"
     override val watchLoopSummaryFmt: (Int, String, String) -> String = { sec, threshold, mem -> "Every ${sec}s · Diff $threshold · $mem" }
     override val memSummaryUnlimitedFmt: (Int) -> String = { count -> "Memory $count (∞)" }
@@ -1111,7 +1135,9 @@ object EnStrings : AppStrings {
     override val mp3FormatLabel = "MP3 (Default)"
     override val instructionsLabel = "Emotion Instructions (Optional)"
     override val instructionsPlaceholder = "Use {emotion} for VLM tone injection; leave blank to omit"
-    override val instructionsSupporting = "Read timeout is 120s (for local CosyVoice 3 model loading). Automatically retries without instructions on HTTP 400/422."
+    override val instructionsSupporting = "Automatically retries without instructions on HTTP 400/422."
+    override val ttsTimeoutLabel = "Request Timeout (s)"
+    override val ttsTimeoutSupporting = "Default 180s, range 10–600s (fits local model cold starts & long synthesis; syncs watchdog)"
     override val voiceTestTitle = "Voice & Bubble Test"
     override val statusSynthesizing = "Synthesizing..."
     override val statusSpeaking = "Speaking..."
@@ -1139,7 +1165,7 @@ object EnStrings : AppStrings {
     override val petScaleTitle = "Pet Size Scale"
     override val petScaleRunningDesc = "Drag slider to resize floating pet live"
     override val petScaleStoppedDesc = "Launch floating pet to preview live scaling"
-    override val petScaleHint = "50% ~ 200% · Supports edge tucking with auto-aligned bubble & mask"
+    override val petScaleHint = "50% ~ 400% · Supports edge tucking with auto-aligned bubble & mask"
     override val resetScale100 = "Reset 100%"
     override val resetPetPos = "Reset Position"
     override val skinWallTitleFmt: (Int) -> String = { n -> "Avatar Gallery ($n)" }
@@ -1217,13 +1243,20 @@ object EnStrings : AppStrings {
     override val menuHideToNotif = "🙈 Hide to Notif"
     override val notifTitle = "AIpet Running"
     override val notifHiddenText = "Pet hidden in notification · Tap \"Show Pet\" to restore"
+    override val notifHiddenWatchingText = "👀 Stealth Auto-Watch"
+    override val notifHiddenWatchingWithErrorFmt: (String) -> String = { err -> "👀 Stealth Auto-Watch · ⚠️ TTS: $err" }
+    override val notifHiddenTtsErrorFmt: (String) -> String = { err -> "⚠️ Background TTS error: $err" }
     override val notifReadyText = "Floating pet ready · Tap for menu / Double-tap to comment"
     override val notifActionHide = "Hide Pet"
     override val notifActionShow = "Show Pet"
+    override val notifActionPauseWatch = "Pause Watch"
+    override val notifActionResumeWatch = "Resume Watch"
     override val notifActionStop = "Stop Service"
     override val notifCircuitBreakerTitle = "AIpet Auto-Watch Paused (Circuit Breaker)"
     override val modeVoiceOnNotice = "Voice playback enabled"
     override val modeBubbleOnlyNotice = "Switched to bubble-only silent mode"
+    override val noticeHiddenSilentPaused = "Silent bubble-only mode: auto-watch paused while hidden (resumes when shown)"
+    override val noticeHiddenVoiceStealth = "Pet hidden — stealth voice auto-watch continues (pause/show in notification)"
 
     // WatchCoordinator & Runtime Notices
     override val watchDetailWatchingFmt: (Int) -> String = { sec -> "Auto-watching · Every ${sec}s" }

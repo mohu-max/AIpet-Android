@@ -3,15 +3,20 @@ package com.aipet.android.pet
 import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.Rect
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.PowerManager
 import com.aipet.android.brain.BrainClient
 import com.aipet.android.brain.BrainResult
 import com.aipet.android.capture.ScreenCaptureEngine
+import com.aipet.android.data.BrainChannel
 import com.aipet.android.data.BrainSettings
 import com.aipet.android.data.MemoryEntry
 import com.aipet.android.data.MemoryStorage
+import com.aipet.android.data.OpenAiTtsChannel
 import com.aipet.android.data.SettingsRepository
 import com.aipet.android.data.TtsBackend
+import com.aipet.android.data.VoiceSettings
 import com.aipet.android.data.WatchPhase
 import com.aipet.android.monitor.AppLogger
 import com.aipet.android.monitor.TokenTracker
@@ -55,11 +60,13 @@ class PetWatchCoordinator(
 
     companion object {
         const val SUSPEND_REASON_SCREEN_OFF = "screen_off"
-        const val WATCHDOG_TIMEOUT_MS = 180_000L
-        const val SPEAK_HARD_TIMEOUT_MS = 180_000L
+        const val MIN_WATCHDOG_TIMEOUT_MS = 180_000L
+        const val MIN_SPEAK_HARD_TIMEOUT_MS = 180_000L
         const val BUSY_TIP_DURATION_MS = 1_500L
         const val BUSY_TIP_MESSAGE = "桌宠正在思考或说话中，请稍后再试~"
     }
+
+    private class HiddenTtsFailureException(message: String) : RuntimeException(message)
 
     interface OverlayDelegate {
         fun getExcludeRects(): List<Rect>
@@ -71,6 +78,8 @@ class PetWatchCoordinator(
         fun fadeOutBubbleNow()
         fun onWatchStateUpdated()
         fun showCircuitBreakerAlert(message: String)
+        fun onHiddenTtsError(shortMessage: String)
+        fun clearHiddenTtsError()
     }
 
     private data class QueuedChat(
@@ -84,8 +93,13 @@ class PetWatchCoordinator(
     private val memoryLoaded = CompletableDeferred<Unit>()
     private var memoryClearedDuringLoad = false
 
+    private val lockGuard = Any()
+    private var taskWakeLock: PowerManager.WakeLock? = null
+    private var taskWifiLock: WifiManager.WifiLock? = null
+
     private var delegate: OverlayDelegate? = null
     private var latestBrainSettings: BrainSettings = BrainSettings()
+    private var latestVoiceSettings: VoiceSettings = VoiceSettings()
 
     private var autoWatchEnabled: Boolean = false
     private var autoWatchBeforeHide: Boolean? = null
@@ -93,6 +107,8 @@ class PetWatchCoordinator(
     private var isBusy: Boolean = false
     @Volatile
     private var busyStartedAtMs: Long = 0L
+    @Volatile
+    private var activeWatchdogTimeoutMs: Long = MIN_WATCHDOG_TIMEOUT_MS
     private var activeTaskToken: Long = 0L
     private var taskSeq: Long = 0L
     private var currentTaskIsAutoWatch: Boolean = false
@@ -146,9 +162,23 @@ class PetWatchCoordinator(
             try {
                 settingsRepository.settingsFlow.collect { appSettings ->
                     val prevInterval = latestBrainSettings.intervalSec
+                    val prevTtsEnabled = latestVoiceSettings.ttsEnabled
                     latestBrainSettings = appSettings.brain
+                    latestVoiceSettings = appSettings.voice
                     syncMemoryBadge()
-                    if (autoWatchEnabled && !isBusy && prevInterval != appSettings.brain.intervalSec) {
+
+                    // If user disables voice while pet is hidden in stealth watch mode, pause auto-watch safely
+                    if (prevTtsEnabled && !appSettings.voice.ttsEnabled &&
+                        delegate?.isPetVisible() == false && autoWatchEnabled
+                    ) {
+                        autoWatchBeforeHide = true
+                        autoWatchEnabled = false
+                        cancelTimer()
+                        forceReleaseBusyState(resetMood = true)
+                        AppLogger.i("小人隐藏期间关闭了语音播报，已自动暂停隐身看屏以防无声空转")
+                        runtimeState.postNotice(AppI18n.current.noticeHiddenSilentPaused)
+                        syncUiState()
+                    } else if (autoWatchEnabled && !isBusy && prevInterval != appSettings.brain.intervalSec) {
                         scheduleNextTick()
                     }
                 }
@@ -191,20 +221,102 @@ class PetWatchCoordinator(
 
     fun isBusy(): Boolean = isBusy
 
+    private fun computeDynamicWatchdogTimeoutMs(
+        brainCfg: BrainSettings = latestBrainSettings,
+        voiceCfg: VoiceSettings = latestVoiceSettings
+    ): Long {
+        val brainSec = brainCfg.timeoutSec
+            .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
+            .toLong()
+        val ttsSec = if (voiceCfg.ttsEnabled && voiceCfg.backend == TtsBackend.OPENAI) {
+            voiceCfg.openAiTimeoutSec
+                .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                .toLong()
+        } else {
+            60L
+        }
+        return maxOf(MIN_WATCHDOG_TIMEOUT_MS, (brainSec + ttsSec + 45L) * 1000L)
+    }
+
+    private fun computeSpeakHardTimeoutMs(voiceCfg: VoiceSettings): Long {
+        val ttsSec = if (voiceCfg.backend == TtsBackend.OPENAI) {
+            voiceCfg.openAiTimeoutSec
+                .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+                .toLong()
+        } else {
+            90L
+        }
+        return maxOf(MIN_SPEAK_HARD_TIMEOUT_MS, (ttsSec + 60L) * 1000L)
+    }
+
+    private fun acquireTaskLocks(timeoutMs: Long) {
+        synchronized(lockGuard) {
+            runCatching {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    val wl = taskWakeLock ?: pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "AIpet:WatchTaskLock"
+                    ).apply {
+                        setReferenceCounted(false)
+                        taskWakeLock = this
+                    }
+                    wl.acquire(timeoutMs.coerceAtLeast(MIN_WATCHDOG_TIMEOUT_MS))
+                }
+            }
+            runCatching {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    val lock = taskWifiLock ?: wm.createWifiLock(wifiMode, "AIpet:WatchWifiLock").apply {
+                        setReferenceCounted(false)
+                        taskWifiLock = this
+                    }
+                    if (!lock.isHeld) {
+                        lock.acquire()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun releaseTaskLocks() {
+        synchronized(lockGuard) {
+            runCatching {
+                val wl = taskWakeLock
+                if (wl != null && wl.isHeld) {
+                    wl.release()
+                }
+            }
+            runCatching {
+                val lock = taskWifiLock
+                if (lock != null && lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+    }
+
     /**
-     * 看门狗自愈检查：若忙碌锁残留但任务协程已失活，或持续忙碌超过 180s 硬上限，
-     * 立即强制取消旧任务、释放音视频资源、重置 isBusy=false 与桌宠状态 idle，并打醒目 WARN 日志。
+     * 看门狗自愈检查：若忙碌锁残留但任务协程已失活，或持续忙碌超过动态硬上限，
+     * 立即强制取消旧任务、释放音视频与电源锁资源、重置 isBusy=false 与桌宠状态 idle，并打醒目 WARN 日志。
      */
     private fun checkAndHealStuckBusyState(triggerContext: String): Boolean {
         if (!isBusy) return false
         val job = activeTaskJob
         val now = System.currentTimeMillis()
         val elapsedMs = if (busyStartedAtMs > 0L) (now - busyStartedAtMs).coerceAtLeast(0L) else 0L
+        val limitMs = activeWatchdogTimeoutMs.coerceAtLeast(MIN_WATCHDOG_TIMEOUT_MS)
 
         val stuckReason = when {
             job == null || !job.isActive -> "忙碌锁残留但任务协程已结束（isActive=${job?.isActive}）"
-            busyStartedAtMs > 0L && elapsedMs >= WATCHDOG_TIMEOUT_MS ->
-                "任务持续忙碌已达 ${String.format(Locale.US, "%.1f", elapsedMs / 1000.0)}s（超过 ${WATCHDOG_TIMEOUT_MS / 1000}s 硬上限）"
+            busyStartedAtMs > 0L && elapsedMs >= limitMs ->
+                "任务持续忙碌已达 ${String.format(Locale.US, "%.1f", elapsedMs / 1000.0)}s（超过 ${limitMs / 1000}s 动态上限）"
             else -> null
         } ?: return false
 
@@ -214,10 +326,11 @@ class PetWatchCoordinator(
         return true
     }
 
-    private fun startWatchdog(taskToken: Long) {
+    private fun startWatchdog(taskToken: Long, timeoutMs: Long) {
+        activeWatchdogTimeoutMs = timeoutMs.coerceAtLeast(MIN_WATCHDOG_TIMEOUT_MS)
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            delay(WATCHDOG_TIMEOUT_MS)
+            delay(activeWatchdogTimeoutMs)
             if (isBusy && activeTaskToken == taskToken) {
                 if (checkAndHealStuckBusyState("后台看门狗超时检查")) {
                     if (!maybeDispatchNextChat()) {
@@ -237,6 +350,7 @@ class PetWatchCoordinator(
         activeTaskJob = null
         oldJob?.cancel()
         runCatching { ttsManager.stopSpeaking() }
+        releaseTaskLocks()
         isBusy = false
         busyStartedAtMs = 0L
         currentTaskIsAutoWatch = false
@@ -273,18 +387,19 @@ class PetWatchCoordinator(
     }
 
     /**
-     * 手机熄屏：立即挂起自动看屏并取消在途自动看屏任务，杜绝熄屏截黑屏浪费 Token。
+     * 手机熄屏（防社死护栏）：立即停表并取消所有在途的 VLM 与 TTS 任务，避免锁屏放兜里突然出声。
      */
     fun onScreenOff() {
         val newlyAdded = suspendReasons.add(SUSPEND_REASON_SCREEN_OFF)
         cancelTimer()
-        if (isBusy && currentTaskIsAutoWatch) {
+        if (isBusy || activeTaskJob != null) {
             forceReleaseBusyState(resetMood = true)
         } else {
+            runCatching { ttsManager.stopSpeaking() }
             checkAndHealStuckBusyState("熄屏状态检查")
         }
         if (newlyAdded && autoWatchEnabled) {
-            AppLogger.i("屏幕已熄灭，自动看屏已暂停（亮屏解锁后自动恢复）")
+            AppLogger.i("屏幕已熄灭，已立即停表并取消在途 VLM/TTS 任务（亮屏解锁后自动恢复）")
         }
         syncUiState()
     }
@@ -305,17 +420,36 @@ class PetWatchCoordinator(
     }
 
     fun onPetHidden() {
+        val voiceCfg = settingsRepository.cachedSettings?.voice ?: latestVoiceSettings
+        latestVoiceSettings = voiceCfg
+
+        if (voiceCfg.ttsEnabled) {
+            // Voice enabled -> enter stealth voice auto-watch mode without disabling autoWatch or killing active tasks
+            autoWatchBeforeHide = null
+            if (autoWatchEnabled || isBusy) {
+                AppLogger.i("悬浮小人已隐藏进通知栏（语音已开启），平滑保持后台隐身自动看屏与在途任务")
+                runtimeState.postNotice(AppI18n.current.noticeHiddenVoiceStealth)
+            } else {
+                AppLogger.i("悬浮小人已隐藏进通知栏")
+            }
+            syncUiState()
+            return
+        }
+
+        // Pure bubble silent mode (ttsEnabled == false): no window & no audio -> pause auto-watch safely
         autoWatchBeforeHide = autoWatchEnabled
         if (autoWatchEnabled) {
             autoWatchEnabled = false
             cancelTimer()
+            runtimeState.postNotice(AppI18n.current.noticeHiddenSilentPaused)
         }
         forceReleaseBusyState(resetMood = true)
-        AppLogger.i("悬浮小人已隐藏进通知栏，当前任务、播报与自动看屏已强制停止")
+        AppLogger.i("悬浮小人已隐藏进通知栏（纯气泡静音模式），当前任务与自动看屏已安全暂停")
         syncUiState()
     }
 
     fun onPetShown() {
+        delegate?.clearHiddenTtsError()
         val prev = autoWatchBeforeHide
         autoWatchBeforeHide = null
         if (prev == true && screenCaptureEngine.isActive() && latestBrainSettings.apiKey.isNotBlank()) {
@@ -324,6 +458,8 @@ class PetWatchCoordinator(
             circuitBreakerTripped = false
             scheduleNextTick()
             AppLogger.i("悬浮小人已恢复显示，自动看屏已恢复")
+        } else if (autoWatchEnabled) {
+            AppLogger.i("悬浮小人已恢复显示，后台隐身自动看屏无缝切回前台展示")
         } else {
             AppLogger.i("悬浮小人已恢复显示")
         }
@@ -358,6 +494,7 @@ class PetWatchCoordinator(
             autoWatchEnabled = true
             consecutiveAutoErrors = 0
             circuitBreakerTripped = false
+            delegate?.clearHiddenTtsError()
             screenCaptureEngine.resetDiffHistory()
             if (isScreenInteractiveAndUnlocked()) {
                 suspendReasons.remove(SUSPEND_REASON_SCREEN_OFF)
@@ -370,6 +507,7 @@ class PetWatchCoordinator(
         } else {
             autoWatchEnabled = false
             circuitBreakerTripped = false
+            delegate?.clearHiddenTtsError()
             cancelTimer()
             if (isBusy || activeTaskJob != null) {
                 forceReleaseBusyState(resetMood = true)
@@ -578,7 +716,9 @@ class PetWatchCoordinator(
         isBusy = true
         busyStartedAtMs = System.currentTimeMillis()
         currentTaskIsAutoWatch = isAuto
-        startWatchdog(myToken)
+        val initialTimeoutMs = computeDynamicWatchdogTimeoutMs()
+        startWatchdog(myToken, initialTimeoutMs)
+        acquireTaskLocks(initialTimeoutMs + 15_000L)
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var completedSuccessfully = false
@@ -590,8 +730,23 @@ class PetWatchCoordinator(
                     return@launch
                 }
 
-                val cfg = settingsRepository.getSnapshot().brain
+                val snapshot = settingsRepository.getSnapshot()
+                val cfg = snapshot.brain
+                val voiceCfg = snapshot.voice
                 latestBrainSettings = cfg
+                latestVoiceSettings = voiceCfg
+
+                // Refresh watchdog & lock ceiling from exact snapshot timeouts
+                val exactTimeoutMs = computeDynamicWatchdogTimeoutMs(cfg, voiceCfg)
+                if (exactTimeoutMs != activeWatchdogTimeoutMs) {
+                    startWatchdog(myToken, exactTimeoutMs)
+                    acquireTaskLocks(exactTimeoutMs + 15_000L)
+                }
+
+                // Guard: if pet is hidden and voice is disabled, skip auto-watch to avoid silent token burn
+                if (isAuto && delegate?.isPetVisible() == false && !voiceCfg.ttsEnabled) {
+                    return@launch
+                }
 
                 syncUiState(
                     overridePhase = WatchPhase.CAPTURING,
@@ -659,6 +814,14 @@ class PetWatchCoordinator(
 
                 appendMemory(MemoryEntry(kind = "watch", assistantText = result.text))
                 completedSuccessfully = true
+            } catch (e: HiddenTtsFailureException) {
+                // Hidden-mode TTS error: must count toward 3-error circuit breaker (never fake success)
+                failedErrorMsg = e.localizedMessage ?: "TTS 合成或播报失败"
+                val shortMsg = failedErrorMsg.lines().firstOrNull().orEmpty().take(80)
+                delegate?.onHiddenTtsError(shortMsg)
+                if (!isAuto) {
+                    runtimeState.postNotice(AppI18n.current.noticeTtsTestErrorFmt(shortMsg))
+                }
             } catch (e: TimeoutCancellationException) {
                 failedErrorMsg = e.localizedMessage ?: "Timeout"
                 AppLogger.e("${if (force) "手动看屏" else "自动看屏"}超时：$failedErrorMsg")
@@ -686,6 +849,7 @@ class PetWatchCoordinator(
                     watchdogJob?.cancel()
                     watchdogJob = null
                     activeTaskJob = null
+                    releaseTaskLocks()
                     isBusy = false
                     busyStartedAtMs = 0L
                     currentTaskIsAutoWatch = false
@@ -718,12 +882,23 @@ class PetWatchCoordinator(
         isBusy = true
         busyStartedAtMs = System.currentTimeMillis()
         currentTaskIsAutoWatch = false
-        startWatchdog(myToken)
+        val initialTimeoutMs = computeDynamicWatchdogTimeoutMs()
+        startWatchdog(myToken, initialTimeoutMs)
+        acquireTaskLocks(initialTimeoutMs + 15_000L)
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                val cfg = settingsRepository.getSnapshot().brain
+                val snapshot = settingsRepository.getSnapshot()
+                val cfg = snapshot.brain
+                val voiceCfg = snapshot.voice
                 latestBrainSettings = cfg
+                latestVoiceSettings = voiceCfg
+
+                val exactTimeoutMs = computeDynamicWatchdogTimeoutMs(cfg, voiceCfg)
+                if (exactTimeoutMs != activeWatchdogTimeoutMs) {
+                    startWatchdog(myToken, exactTimeoutMs)
+                    acquireTaskLocks(exactTimeoutMs + 15_000L)
+                }
 
                 var imgB64: String? = null
                 if (chat.attachScreenshot && screenCaptureEngine.isActive()) {
@@ -779,6 +954,11 @@ class PetWatchCoordinator(
                     )
                 )
                 consecutiveAutoErrors = 0
+            } catch (e: HiddenTtsFailureException) {
+                val msg = e.localizedMessage ?: "TTS 合成或播报失败"
+                val shortMsg = msg.lines().firstOrNull().orEmpty().take(80)
+                delegate?.onHiddenTtsError(shortMsg)
+                runtimeState.postNotice(AppI18n.current.noticeChatFailFmt(shortMsg))
             } catch (e: TimeoutCancellationException) {
                 val msg = e.localizedMessage ?: "Timeout"
                 val shortMsg = msg.lines().firstOrNull().orEmpty().take(90)
@@ -802,6 +982,7 @@ class PetWatchCoordinator(
                     watchdogJob?.cancel()
                     watchdogJob = null
                     activeTaskJob = null
+                    releaseTaskLocks()
                     isBusy = false
                     busyStartedAtMs = 0L
                     currentTaskIsAutoWatch = false
@@ -823,6 +1004,7 @@ class PetWatchCoordinator(
         if (text.isEmpty()) return
 
         val voiceCfg = settingsRepository.getSnapshot().voice
+        latestVoiceSettings = voiceCfg
 
         // Pure Bubble Silent Mode: zero TTS dependency, zero synthesis latency, reading-friendly stay time
         if (!voiceCfg.ttsEnabled) {
@@ -857,8 +1039,13 @@ class PetWatchCoordinator(
             )
         }
 
+        val speakHardTimeoutMs = computeSpeakHardTimeoutMs(voiceCfg)
+        val hiddenAtStart = delegate?.isPetVisible() == false
+        var ttsErrorMsg: String? = null
+        var timedOut = false
+
         try {
-            withTimeout(SPEAK_HARD_TIMEOUT_MS) {
+            withTimeout(speakHardTimeoutMs) {
                 suspendCancellableCoroutine { cont ->
                     cont.invokeOnCancellation {
                         ttsManager.stopSpeaking()
@@ -867,6 +1054,7 @@ class PetWatchCoordinator(
                         text = text,
                         emotion = result.emotion,
                         voiceConfigOverride = voiceCfg,
+                        hiddenMode = hiddenAtStart,
                         onStart = {
                             runtimeState.setLastBubbleText(text)
                             runtimeState.setSpeaking(true)
@@ -883,19 +1071,35 @@ class PetWatchCoordinator(
                             }
                         },
                         onError = { errMsg ->
-                            runtimeState.postNotice(AppI18n.current.noticeTtsFallbackFmt(errMsg.take(70)))
+                            ttsErrorMsg = errMsg
+                            if (!hiddenAtStart && delegate?.isPetVisible() != false) {
+                                runtimeState.postNotice(AppI18n.current.noticeTtsFallbackFmt(errMsg.take(70)))
+                            }
                         }
                     )
                 }
             }
         } catch (_: TimeoutCancellationException) {
-            AppLogger.w("语音播报等待超过 ${SPEAK_HARD_TIMEOUT_MS / 1000}s 兜底硬超时，强制停止播放并释放忙碌锁")
+            timedOut = true
+            AppLogger.e("语音播报等待超过 ${speakHardTimeoutMs / 1000}s 动态硬超时，强制停止播放并释放忙碌锁")
             ttsManager.stopSpeaking()
             runtimeState.postNotice(AppI18n.current.noticeTtsTimeout)
         } finally {
             runtimeState.setSpeaking(false)
             delegate?.onPetMoodChanged("idle")
             delegate?.scheduleBubbleAutoHide()
+        }
+
+        val isHiddenNow = hiddenAtStart || delegate?.isPetVisible() == false
+        if (timedOut && isHiddenNow) {
+            throw HiddenTtsFailureException("后台语音合成或播报超时（>${speakHardTimeoutMs / 1000}s）")
+        }
+        val err = ttsErrorMsg
+        if (err != null && isHiddenNow) {
+            throw HiddenTtsFailureException(err)
+        }
+        if (err == null && !timedOut) {
+            delegate?.clearHiddenTtsError()
         }
     }
 

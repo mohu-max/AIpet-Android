@@ -46,6 +46,7 @@ import com.aipet.android.AiPetApplication
 import com.aipet.android.MainActivity
 import com.aipet.android.R
 import com.aipet.android.capture.ScreenCapturePermissionActivity
+import com.aipet.android.data.AppSettings
 import com.aipet.android.data.TtsBackend
 import com.aipet.android.monitor.AppLogger
 import com.aipet.android.pet.PetWatchCoordinator
@@ -77,6 +78,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
         const val ACTION_SET_AUTO_WATCH = "com.aipet.android.action.SET_AUTO_WATCH"
+        const val ACTION_TOGGLE_AUTO_WATCH = "com.aipet.android.action.TOGGLE_AUTO_WATCH"
         const val EXTRA_AUTO_WATCH_ENABLED = "extra_auto_watch_enabled"
         const val ACTION_ROAST_NOW = "com.aipet.android.action.ROAST_NOW"
         const val ACTION_TEST_VISION = "com.aipet.android.action.TEST_VISION"
@@ -125,7 +127,14 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private var touchView: PetTouchHitboxView? = null
     private var touchParams: WindowManager.LayoutParams? = null
 
+    // 1x1 transparent pass-through keep-alive micro-anchor (attached ONLY during hidden stealth watch/busy)
+    // NEVER added to getExcludeRects(), immediately removed when idle & auto-watch stopped or pet shown.
+    private var keepAliveAnchorView: View? = null
+    private var keepAliveAnchorParams: WindowManager.LayoutParams? = null
+
     private var currentMood: String = "idle"
+    private var hiddenTtsErrorBanner: String? = null
+    private val pendingAttachLayoutListeners = java.util.WeakHashMap<View, View.OnAttachStateChangeListener>()
 
     private var menuView: View? = null
     private var menuParams: WindowManager.LayoutParams? = null
@@ -187,6 +196,21 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ensureNotificationChannels()
         registerScreenStateReceiver()
+
+        // Synchronously hydrate persisted settings BEFORE onStartCommand() can attach overlays,
+        // ensuring Frame 0 uses the real saved petScale, position, skin, theme, and language.
+        val initial = app.settingsRepository.getSnapshotBlocking()
+        isDarkTheme = initial.isDarkTheme
+        currentLanguageCode = initial.language
+        AppI18n.updateLanguage(initial.language)
+        isTtsEnabled = initial.voice.ttsEnabled
+        isOpenAiTtsBackend = initial.voice.backend == TtsBackend.OPENAI
+        savedPosXRatio = initial.petPosXRatio
+        savedPosYRatio = initial.petPosYRatio
+        hasAppliedInitialSavedPos = true
+        currentSkin = app.skinManager.resolveSkinById(initial.activeSkinId)
+        currentPetScale = initial.petScale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
+
         app.watchCoordinator.attachDelegate(this)
 
         serviceScope.launch {
@@ -203,7 +227,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 petView?.setDarkTheme(isDarkTheme)
                 effectView?.setDarkTheme(isDarkTheme)
 
-                // Restore persisted position if overlay attached before first DataStore emission
+                // Restore persisted position if overlay attached before saved position was available
                 if (!hasAppliedInitialSavedPos) {
                     hasAppliedInitialSavedPos = true
                     val pView = petView
@@ -235,11 +259,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 currentSkin = resolvedSkin
                 petView?.setSkin(resolvedSkin)
 
-                // Live smooth pet resize
-                val clampedScale = settings.petScale.coerceIn(0.5f, 2.0f)
-                if (kotlin.math.abs(clampedScale - currentPetScale) > 0.001f) {
-                    currentPetScale = clampedScale
-                    applyPetScaleToOverlay(clampedScale)
+                // Live smooth pet resize (50% ~ 400%)
+                val clampedScale = settings.petScale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
+                val scaleChanged = kotlin.math.abs(clampedScale - currentPetScale) > 0.001f
+                currentPetScale = clampedScale
+                val pParams = petParams
+                if (pParams != null) {
+                    val (expectedW, expectedH) = computeOverlaySizePx(clampedScale)
+                    if (scaleChanged || pParams.width != expectedW || pParams.height != expectedH) {
+                        applyPetScaleToOverlay(clampedScale)
+                    }
                 }
             }
         }
@@ -286,6 +315,27 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
                 val enable = intent.getBooleanExtra(EXTRA_AUTO_WATCH_ENABLED, false)
                 if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = true)) {
                     app.watchCoordinator.setAutoWatch(enable)
+                }
+            }
+
+            ACTION_TOGGLE_AUTO_WATCH -> {
+                if (ensureForegroundRunning(withMediaProjection = hasMediaProjectionFgs, attachOverlayIfPermitted = false)) {
+                    val currentlyEnabled = app.watchCoordinator.isAutoWatchEnabled()
+                    if (currentlyEnabled) {
+                        app.watchCoordinator.setAutoWatch(false)
+                    } else if (app.screenCaptureEngine.isActive()) {
+                        if (!isPetVisible && !isTtsEnabled) {
+                            showPetFromNotification()
+                        }
+                        app.watchCoordinator.setAutoWatch(true)
+                    } else {
+                        startActivity(
+                            ScreenCapturePermissionActivity.createIntent(
+                                context = this,
+                                pendingAction = ScreenCapturePermissionActivity.PENDING_ENABLE_AUTO_WATCH
+                            )
+                        )
+                    }
                 }
             }
 
@@ -500,18 +550,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val notification = buildNotification(isVisible = isPetVisible)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val fgsType = if (withMediaProjection) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (withMediaProjection) {
+                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 }
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val fgsType = if (withMediaProjection) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                } else {
-                    0
+                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (withMediaProjection) {
+                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 }
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
             } else {
@@ -539,6 +587,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private fun stopPetService() {
         AppLogger.i("正在关闭悬浮桌宠前台服务")
         cancelPendingCallbacks()
+        hiddenTtsErrorBanner = null
         app.watchCoordinator.stopAllAndReset(keepMemory = true)
         app.screenCaptureEngine.stopProjection()
         app.ttsManager.stopSpeaking()
@@ -555,10 +604,12 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         hideBubbleImmediate()
         hideTipImmediate()
         petView?.visibility = View.GONE
+        effectView?.resetToIdleImmediate()
         detachEffectWindow()
         touchView?.visibility = View.GONE
         app.watchCoordinator.onPetHidden()
         app.petRuntimeState.setPetVisible(false)
+        syncKeepAliveAnchor()
         updateNotification()
     }
 
@@ -568,6 +619,8 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             createAndAttachPetView()
         }
         isPetVisible = true
+        hiddenTtsErrorBanner = null
+        detachKeepAliveAnchor()
         petView?.visibility = View.VISIBLE
         touchView?.visibility = View.VISIBLE
         clampPetPosition(updateWindow = true)
@@ -579,7 +632,67 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         }
         app.petRuntimeState.setPetVisible(true)
         app.watchCoordinator.onPetShown()
+        syncKeepAliveAnchor()
         updateNotification()
+    }
+
+    /**
+     * 隐藏看屏保活 1×1 px 透明穿透微锚点：
+     * - 仅在 `!isPetVisible && (autoWatchEnabled || isBusy)` 期间挂载，维持系统 `hasOverlayUi = true` 防冻结；
+     * - alpha = 0.01f、完全穿透不可点击、绝不加入 getExcludeRects()；
+     * - 一旦小人恢复显示或停止看屏且待机，立即 removeViewImmediate 卸载。
+     */
+    private fun syncKeepAliveAnchor() {
+        val shouldKeepAlive = !isPetVisible &&
+            Settings.canDrawOverlays(this) &&
+            (app.watchCoordinator.isAutoWatchEnabled() || app.watchCoordinator.isBusy())
+        if (shouldKeepAlive) {
+            attachKeepAliveAnchor()
+        } else {
+            detachKeepAliveAnchor()
+        }
+    }
+
+    private fun attachKeepAliveAnchor() {
+        if (keepAliveAnchorView != null) return
+        if (!Settings.canDrawOverlays(this)) return
+        val anchor = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = false
+            isFocusable = false
+        }
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            alpha = 0.01f
+        }
+        try {
+            windowManager.addView(anchor, params)
+            keepAliveAnchorView = anchor
+            keepAliveAnchorParams = params
+            AppLogger.i("已挂载隐身看屏 1×1 透明穿透保活微锚点（防止后台切出后进程被冻结）")
+        } catch (e: Exception) {
+            AppLogger.w("挂载保活微锚点失败：${e.localizedMessage ?: e.javaClass.simpleName}")
+            keepAliveAnchorView = null
+            keepAliveAnchorParams = null
+        }
+    }
+
+    private fun detachKeepAliveAnchor() {
+        val anchor = keepAliveAnchorView ?: return
+        keepAliveAnchorView = null
+        keepAliveAnchorParams = null
+        safeRemoveView(anchor)
+        AppLogger.i("已卸载隐身看屏保活微锚点")
     }
 
     // ---------------------- OverlayDelegate Callbacks ----------------------
@@ -672,7 +785,22 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     }
 
     override fun onWatchStateUpdated() {
+        syncKeepAliveAnchor()
         updateNotification()
+    }
+
+    override fun onHiddenTtsError(shortMessage: String) {
+        val clean = shortMessage.trim().take(60)
+        if (clean.isEmpty()) return
+        hiddenTtsErrorBanner = clean
+        updateNotification()
+    }
+
+    override fun clearHiddenTtsError() {
+        if (hiddenTtsErrorBanner != null) {
+            hiddenTtsErrorBanner = null
+            updateNotification()
+        }
     }
 
     override fun showCircuitBreakerAlert(message: String) {
@@ -748,6 +876,16 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val toggleWatchIntent = Intent(this, FloatingPetService::class.java).apply {
+            action = ACTION_TOGGLE_AUTO_WATCH
+        }
+        val toggleWatchPending = PendingIntent.getService(
+            this,
+            103,
+            toggleWatchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stopIntent = Intent(this, FloatingPetService::class.java).apply {
             action = ACTION_STOP
         }
@@ -761,14 +899,25 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val s = AppI18n.current
         val runtime = app.petRuntimeState.state.value
         val toggleLabel = if (isVisible) s.notifActionHide else s.notifActionShow
+        val watchActionLabel = if (runtime.autoWatchEnabled) {
+            s.notifActionPauseWatch
+        } else {
+            s.notifActionResumeWatch
+        }
+        val hiddenErr = hiddenTtsErrorBanner
         val statusText = when {
+            !isVisible && runtime.circuitBreakerTripped -> "⚠️ ${runtime.watchStatusDetail}"
+            !isVisible && runtime.autoWatchEnabled && !hiddenErr.isNullOrBlank() ->
+                s.notifHiddenWatchingWithErrorFmt(hiddenErr)
+            !isVisible && runtime.autoWatchEnabled -> s.notifHiddenWatchingText
+            !isVisible && !hiddenErr.isNullOrBlank() -> s.notifHiddenTtsErrorFmt(hiddenErr)
             !isVisible -> s.notifHiddenText
             runtime.circuitBreakerTripped -> "⚠️ ${runtime.watchStatusDetail}"
             runtime.autoWatchEnabled -> "👀 ${runtime.watchStatusDetail}"
             else -> s.notifReadyText
         }
 
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_pet_notification)
             .setContentTitle(s.notifTitle)
             .setContentText(statusText)
@@ -777,20 +926,38 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppPending)
             .addAction(0, toggleLabel, togglePending)
+            .addAction(0, watchActionLabel, toggleWatchPending)
             .addAction(0, s.notifActionStop, stopPending)
-            .build()
+
+        if (!hiddenErr.isNullOrBlank()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(statusText))
+        }
+        return builder.build()
     }
 
     // ---------------------- Floating Pet Window & Gestures ----------------------
 
+    private fun effectiveOverlayScale(): Float {
+        val baseW = dp(BASE_OVERLAY_W_DP).coerceAtLeast(1)
+        val curW = petParams?.width ?: 0
+        return if (curW > 0) {
+            (curW.toFloat() / baseW.toFloat()).coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
+        } else {
+            currentPetScale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
+        }
+    }
+
     private fun computeOverlaySizePx(scale: Float): Pair<Int, Int> {
-        val clamped = scale.coerceIn(0.5f, 2.0f)
+        val clamped = scale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
         val rawW = (dp(BASE_OVERLAY_W_DP) * clamped).roundToInt()
         val rawH = (dp(BASE_OVERLAY_H_DP) * clamped).roundToInt()
-        val safe = getSafeScreenBounds()
-        val maxAllowed = (minOf(safe.width(), safe.height()) * 0.72f).roundToInt().coerceAtLeast(dp(56))
-        val outW = rawW.coerceIn(dp(52), maxAllowed)
-        val outH = rawH.coerceIn(dp(54), maxAllowed)
+        val full = getFullScreenBounds()
+        // Allow up to 400% scaling (width may approach/slightly exceed narrow phone screen width),
+        // while still capping against pathological extreme dimensions to avoid WindowManager OOM.
+        val maxAllowedW = (full.width() * 1.15f).roundToInt().coerceAtLeast(dp(56))
+        val maxAllowedH = (full.height() * 0.90f).roundToInt().coerceAtLeast(dp(56))
+        val outW = rawW.coerceIn(dp(52), maxAllowedW)
+        val outH = rawH.coerceIn(dp(54), maxAllowedH)
         return Pair(outW, outH)
     }
 
@@ -800,18 +967,20 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
      * - 缩放小时保底不低于 48dp，且不超过当前可视主体宽高，确保拖拽、单击、双击始终顺手。
      */
     private fun computeTouchSizePx(scale: Float, overlayW: Int, overlayH: Int): Pair<Int, Int> {
-        val clamped = scale.coerceIn(0.5f, 2.0f)
+        val clamped = scale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
         val sideInset = (overlayW * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
         val topInset = (overlayH * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
         val bottomInset = (overlayH * PetAvatarView.BOTTOM_BODY_MARGIN_RATIO).roundToInt()
-        val bodyW = (overlayW - sideInset * 2).coerceAtLeast(dp(MIN_TOUCH_SIZE_DP))
-        val bodyH = (overlayH - topInset - bottomInset).coerceAtLeast(dp(MIN_TOUCH_SIZE_DP))
-
         val minFloor = dp(MIN_TOUCH_SIZE_DP)
+        val bodyW = (overlayW - sideInset * 2).coerceAtLeast(minFloor)
+        val bodyH = (overlayH - topInset - bottomInset).coerceAtLeast(minFloor)
+
+        val maxTouchW = bodyW.coerceAtMost(overlayW).coerceAtLeast(minFloor)
+        val maxTouchH = bodyH.coerceAtMost(overlayH).coerceAtLeast(minFloor)
         val rawW = (dp(BASE_TOUCH_W_DP) * clamped).roundToInt()
         val rawH = (dp(BASE_TOUCH_H_DP) * clamped).roundToInt()
-        val outW = rawW.coerceIn(minFloor, bodyW.coerceAtMost(overlayW))
-        val outH = rawH.coerceIn(minFloor, bodyH.coerceAtMost(overlayH))
+        val outW = rawW.coerceIn(minFloor, maxTouchW)
+        val outH = rawH.coerceIn(minFloor, maxTouchH)
         return Pair(outW, outH)
     }
 
@@ -890,7 +1059,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val eView = effectView ?: return
         val eParams = effectParams ?: return
 
-        val clamped = currentPetScale.coerceIn(0.5f, 2.0f)
+        val clamped = effectiveOverlayScale()
         val extraTop = (dp(EFFECT_EXTRA_TOP_DP) * clamped).roundToInt()
         val extraSide = (dp(EFFECT_EXTRA_SIDE_DP) * clamped).roundToInt()
         val bodyTopInset = (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt().coerceAtLeast(2)
@@ -990,7 +1159,11 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     private fun computeDefaultPetPosition(overlayW: Int, overlayH: Int): Pair<Int, Int> {
         val safeBounds = getSafeScreenBounds()
         val approxSideInset = (overlayW * PetAvatarView.SIDE_BODY_MARGIN_RATIO).roundToInt()
-        val defX = (safeBounds.right - overlayW + approxSideInset / 2 - dp(6)).coerceAtLeast(safeBounds.left)
+        val defX = if (overlayW >= safeBounds.width()) {
+            safeBounds.left + (safeBounds.width() - overlayW) / 2
+        } else {
+            (safeBounds.right - overlayW + approxSideInset / 2 - dp(6)).coerceAtLeast(safeBounds.left)
+        }
         val defY = safeBounds.top + ((safeBounds.height() - overlayH) * 0.40f).roundToInt()
         return Pair(defX, defY)
     }
@@ -1059,7 +1232,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
         // Window 2: On-demand Pass-Through Effect Overlay (••• / sparkles / notes / shock / waves)
         // Attached via addView only while non-idle & visible, detached via removeViewImmediate on idle.
-        val clampedScale = currentPetScale.coerceIn(0.5f, 2.0f)
+        val clampedScale = currentPetScale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
         val extraTop = (dp(EFFECT_EXTRA_TOP_DP) * clampedScale).roundToInt()
         val extraSide = (dp(EFFECT_EXTRA_SIDE_DP) * clampedScale).roundToInt()
         val fxParams = WindowManager.LayoutParams(
@@ -1620,7 +1793,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val gap = dp(6)
         val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
             ?: (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
-        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * currentPetScale.coerceIn(0.5f, 2.0f)).roundToInt()
+        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * effectiveOverlayScale()).roundToInt()
 
         // Clamp horizontal anchor to visible screen so bubble stays cleanly flush against edge when pet hides off-screen
         val visibleAnchorX = (pParams.x + pParams.width / 2).coerceIn(safe.left, safe.right)
@@ -1725,7 +1898,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         val pParams = petParams ?: return
         val topInset = petView?.getTopEffectInsetPx()?.takeIf { it > 0 }
             ?: (pParams.height * PetAvatarView.TOP_BODY_MARGIN_RATIO).roundToInt()
-        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * currentPetScale.coerceIn(0.5f, 2.0f)).roundToInt()
+        val extraTopPx = (dp(EFFECT_EXTRA_TOP_DP) * effectiveOverlayScale()).roundToInt()
 
         val bView = bubbleView
         val bParams = bubbleParams
@@ -1843,19 +2016,28 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
 
         val bodyW = (w - sideInset * 2).coerceAtLeast(dp(36))
         val bodyH = (h - topInset - bottomInset).coerceAtLeast(dp(36))
+        val screenW = full.width().coerceAtLeast(1)
+        val screenH = full.height().coerceAtLeast(1)
 
-        // Left / Right: keep at least max(35% of bodyW, 40dp) inside visible screen [0, screenW]
-        val minVisibleW = maxOf((bodyW * 0.35f).roundToInt(), dp(40)).coerceAtMost(bodyW)
-        val minX = full.left + minVisibleW - (w - sideInset)
-        val maxX = (full.right - minVisibleW - sideInset).coerceAtLeast(minX)
+        // Left / Right: keep at least max(35% of bodyW, 40dp) inside visible screen [0, screenW],
+        // capped to screenW so 300%~400% oversized avatars never invert minX > maxX.
+        val minVisibleW = maxOf((bodyW * 0.35f).roundToInt(), dp(40))
+            .coerceAtMost(minOf(bodyW, screenW))
+        val rawMinX = full.left + minVisibleW - (w - sideInset)
+        val rawMaxX = full.right - minVisibleW - sideInset
+        val minX = minOf(rawMinX, rawMaxX)
+        val maxX = maxOf(rawMinX, rawMaxX)
 
         // Top: conservative to avoid fighting Android notification shade pull-down
         val minBodyTop = maxOf(dp(8), safe.top - (bodyH * 0.15f).roundToInt())
-        val minY = minBodyTop - topInset
+        val rawMinY = minBodyTop - topInset
 
         // Bottom: allow hiding up to 65% of bodyH off bottom, keep at least max(35%, 40dp) inside screen
-        val minVisibleH = maxOf((bodyH * 0.35f).roundToInt(), dp(40)).coerceAtMost(bodyH)
-        val maxY = (full.bottom - minVisibleH - topInset).coerceAtLeast(minY)
+        val minVisibleH = maxOf((bodyH * 0.35f).roundToInt(), dp(40))
+            .coerceAtMost(minOf(bodyH, screenH))
+        val rawMaxY = full.bottom - minVisibleH - topInset
+        val minY = minOf(rawMinY, rawMaxY)
+        val maxY = maxOf(rawMinY, rawMaxY)
 
         params.x = params.x.coerceIn(minX, maxX)
         params.y = params.y.coerceIn(minY, maxY)
@@ -1922,6 +2104,7 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
     }
 
     private fun removeAllOverlays() {
+        detachKeepAliveAnchor()
         hideQuickMenu()
         hideTipImmediate()
         hideBubbleImmediate()
@@ -1935,17 +2118,47 @@ class FloatingPetService : Service(), PetWatchCoordinator.OverlayDelegate {
         petView?.let { safeRemoveView(it) }
         petView = null
         petParams = null
+        pendingAttachLayoutListeners.clear()
     }
 
     private fun safeUpdateViewLayout(view: View, params: WindowManager.LayoutParams) {
-        runCatching {
-            if (view.isAttachedToWindow) {
+        if (view.isAttachedToWindow) {
+            pendingAttachLayoutListeners.remove(view)?.let { oldListener ->
+                runCatching { view.removeOnAttachStateChangeListener(oldListener) }
+            }
+            runCatching {
                 windowManager.updateViewLayout(view, params)
             }
+            return
         }
+
+        // Guard against addView() -> immediate layout update before first ViewRootImpl traversal finishes attach:
+        // defer updateViewLayout to onViewAttachedToWindow so updates are NEVER silently dropped.
+        pendingAttachLayoutListeners.remove(view)?.let { oldListener ->
+            runCatching { view.removeOnAttachStateChangeListener(oldListener) }
+        }
+        val listener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                pendingAttachLayoutListeners.remove(v)
+                runCatching {
+                    windowManager.updateViewLayout(v, params)
+                }
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                pendingAttachLayoutListeners.remove(v)
+            }
+        }
+        pendingAttachLayoutListeners[view] = listener
+        view.addOnAttachStateChangeListener(listener)
     }
 
     private fun safeRemoveView(view: View) {
+        pendingAttachLayoutListeners.remove(view)?.let { oldListener ->
+            runCatching { view.removeOnAttachStateChangeListener(oldListener) }
+        }
         runCatching {
             if (view.isAttachedToWindow) {
                 windowManager.removeViewImmediate(view)

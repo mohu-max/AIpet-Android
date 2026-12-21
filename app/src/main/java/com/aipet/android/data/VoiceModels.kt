@@ -19,7 +19,8 @@ data class OpenAiTtsChannel(
     val voice: String = DEFAULT_VOICE,
     val speed: Float = 1.0f,
     val responseFormat: String = DEFAULT_FORMAT,
-    val instructions: String = ""
+    val instructions: String = "",
+    val timeoutSec: Int = DEFAULT_TIMEOUT_SEC
 ) {
     companion object {
         const val DEFAULT_CHANNEL_NAME = "默认语音渠道"
@@ -27,6 +28,9 @@ data class OpenAiTtsChannel(
         const val DEFAULT_MODEL = "gpt-4o-mini-tts"
         const val DEFAULT_VOICE = "alloy"
         const val DEFAULT_FORMAT = "mp3"
+        const val DEFAULT_TIMEOUT_SEC = 180
+        const val MIN_TIMEOUT_SEC = 10
+        const val MAX_TIMEOUT_SEC = 600
         val VALID_FORMATS = listOf("mp3", "wav")
     }
 }
@@ -49,6 +53,7 @@ data class VoiceSettings(
     val openAiSpeed: Float = 1.0f,
     val openAiFormat: String = OpenAiTtsChannel.DEFAULT_FORMAT,
     val openAiInstructions: String = "",
+    val openAiTimeoutSec: Int = OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC,
     // Common test bar
     val testText: String = AppSettings.DEFAULT_TEST_TEXT,
     val testEmotion: String = ""

@@ -507,7 +507,7 @@ class PetAvatarView(context: Context) : FrameLayout(context) {
 }
 
 /**
- * 内置代码自绘 Q 版靛蓝动态小人（所有笔画与五官尺寸严格按视图宽高自适应，支持 50%~200% 无损缩放）。
+ * 内置代码自绘 Q 版靛蓝动态小人（所有笔画与五官尺寸严格按视图宽高自适应，支持 50%~400% 无损缩放）。
  */
 internal class DefaultPetCanvasView(context: Context) : View(context) {
 

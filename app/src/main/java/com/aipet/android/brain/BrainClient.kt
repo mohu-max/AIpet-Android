@@ -23,6 +23,8 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Calendar
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -90,6 +92,39 @@ class BrainClient(
                 }
             }
             return lines.joinToString("\n")
+        }
+
+        /**
+         * 生成精确到分钟含星期的当前本地时间戳，如 `[当前时间: 2026-12-21 17:46 周一]`。
+         * 仅附在最新一条 user 消息末尾，绝不写入 System Prompt 或历史记忆，以最大化前缀缓存命中率。
+         */
+        fun formatCurrentLocalTimestamp(nowMillis: Long = System.currentTimeMillis()): String {
+            val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+            val year = cal.get(Calendar.YEAR)
+            val month = cal.get(Calendar.MONTH) + 1
+            val day = cal.get(Calendar.DAY_OF_MONTH)
+            val hour = cal.get(Calendar.HOUR_OF_DAY)
+            val minute = cal.get(Calendar.MINUTE)
+            val weekday = when (cal.get(Calendar.DAY_OF_WEEK)) {
+                Calendar.SUNDAY -> "周日"
+                Calendar.MONDAY -> "周一"
+                Calendar.TUESDAY -> "周二"
+                Calendar.WEDNESDAY -> "周三"
+                Calendar.THURSDAY -> "周四"
+                Calendar.FRIDAY -> "周五"
+                Calendar.SATURDAY -> "周六"
+                else -> ""
+            }
+            return String.format(
+                Locale.US,
+                "[当前时间: %04d-%02d-%02d %02d:%02d %s]",
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                weekday
+            )
         }
 
         fun parseVlmResponse(
@@ -246,7 +281,7 @@ class BrainClient(
         temperature: Float = 0.85f,
         disableThinking: Boolean = true,
         reasoningEffort: String = "low",
-        timeoutSec: Int = 45,
+        timeoutSec: Int = BrainChannel.DEFAULT_TIMEOUT_SEC,
         appendFormatPrompt: Boolean = true,
         formatPromptText: String = ""
     ): BrainResult {
@@ -270,6 +305,10 @@ class BrainClient(
                 append("\n\n【最近交互记忆（按时间顺序，请保持连贯，绝不要重复说过的话或同一个梗）】\n")
                 append(histBlock)
             }
+
+            // Append current local timestamp ONLY at the tail of the latest user message (preserves prefix cache)
+            append("\n\n")
+            append(formatCurrentLocalTimestamp())
         }
 
         val messages = JSONArray().apply {
@@ -320,7 +359,7 @@ class BrainClient(
         temperature: Float = 0.85f,
         disableThinking: Boolean = true,
         reasoningEffort: String = "low",
-        timeoutSec: Int = 45,
+        timeoutSec: Int = BrainChannel.DEFAULT_TIMEOUT_SEC,
         appendFormatPrompt: Boolean = true,
         formatPromptText: String = ""
     ): BrainResult {
@@ -354,6 +393,8 @@ class BrainClient(
                     "请结合最近聊天记录自然直接地回应用户$tailHint。"
             )
         }
+        // Append current local timestamp ONLY at the tail of the latest user message (preserves prefix cache)
+        parts.add(formatCurrentLocalTimestamp())
 
         val userPromptText = parts.joinToString("\n\n")
         val messages = JSONArray().apply {
@@ -431,19 +472,16 @@ class BrainClient(
             if (it in BrainChannel.VALID_REASONING_EFFORTS) it else "low"
         }
 
-        // Thinking enabled -> open up max_tokens & ensure timeout >= 60s
         val effectiveMaxTokens = if (disableThinking) DEFAULT_MAX_TOKENS_FAST else DEFAULT_MAX_TOKENS_THINKING
-        val effectiveTimeoutSec = if (disableThinking) {
-            timeoutSec.toLong().coerceAtLeast(30L)
-        } else {
-            timeoutSec.toLong().coerceAtLeast(75L)
-        }
-
-        val effectiveCallTimeoutSec = (effectiveTimeoutSec + 25L).coerceIn(50L, 150L)
+        val effectiveReadTimeoutSec = timeoutSec.toLong().coerceIn(
+            BrainChannel.MIN_TIMEOUT_SEC.toLong(),
+            BrainChannel.MAX_TIMEOUT_SEC.toLong()
+        )
+        val effectiveCallTimeoutSec = effectiveReadTimeoutSec + 20L
 
         val client = baseHttpClient.newBuilder()
             .connectTimeout(20L, TimeUnit.SECONDS)
-            .readTimeout(effectiveTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(effectiveReadTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
             .callTimeout(effectiveCallTimeoutSec, TimeUnit.SECONDS)
             .build()

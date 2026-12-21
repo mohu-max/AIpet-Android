@@ -2,13 +2,18 @@ package com.aipet.android.tts
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.aipet.android.data.OpenAiTtsChannel
 import com.aipet.android.data.TtsBackend
 import com.aipet.android.data.VoiceSettings
 import com.aipet.android.monitor.AppLogger
@@ -24,7 +29,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.EOFException
 import java.io.File
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -105,9 +115,17 @@ class TtsManager(private val context: Context) {
     }
 
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val openAiClient = OpenAiTtsClient()
+
+    private val audioFocusLock = Any()
+    private var activeAudioFocusRequest: AudioFocusRequest? = null
+    private var hasLegacyAudioFocus = false
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener {
+        // Transient duck playback: no-op on transient focus changes
+    }
 
     private var tts: TextToSpeech? = null
     private var voiceMap: Map<String, Voice> = emptyMap()
@@ -144,7 +162,8 @@ class TtsManager(private val context: Context) {
 
     private data class SpeakCallbacks(
         val onStart: (() -> Unit)?,
-        val onComplete: (() -> Unit)?
+        val onComplete: (() -> Unit)?,
+        val onError: ((String) -> Unit)? = null
     )
 
     private val callbacksMap = ConcurrentHashMap<String, SpeakCallbacks>()
@@ -298,6 +317,7 @@ class TtsManager(private val context: Context) {
                         cancelSystemTimeoutJob()
                         activeOnComplete = null
                         _state.update { it.copy(isSpeaking = false, isSynthesizing = false) }
+                        cb.onError?.invoke("系统 TTS 朗读异常")
                         cb.onComplete?.invoke()
                     }
                 }
@@ -311,6 +331,7 @@ class TtsManager(private val context: Context) {
                         cancelSystemTimeoutJob()
                         activeOnComplete = null
                         _state.update { it.copy(isSpeaking = false, isSynthesizing = false) }
+                        cb.onError?.invoke("系统 TTS 朗读出错（code=$errorCode）")
                         cb.onComplete?.invoke()
                     }
                 }
@@ -447,6 +468,7 @@ class TtsManager(private val context: Context) {
         text: String,
         emotion: String = "",
         voiceConfigOverride: VoiceSettings? = null,
+        hiddenMode: Boolean = false,
         onStart: (() -> Unit)? = null,
         onComplete: (() -> Unit)? = null,
         onError: ((String) -> Unit)? = null
@@ -505,6 +527,7 @@ class TtsManager(private val context: Context) {
                 text = cleanText,
                 emotion = emotion,
                 cfg = cfg,
+                hiddenMode = hiddenMode,
                 onStart = safeOnStart,
                 onComplete = safeOnComplete,
                 onError = onError
@@ -518,8 +541,10 @@ class TtsManager(private val context: Context) {
             cleanText = cleanText,
             volume = cfg.volume.coerceIn(0f, 1f),
             speechRate = cfg.systemSpeechRate.coerceIn(0.5f, 2.0f),
+            hiddenMode = hiddenMode,
             onStart = safeOnStart,
-            onComplete = safeOnComplete
+            onComplete = safeOnComplete,
+            onError = onError
         )
     }
 
@@ -528,15 +553,30 @@ class TtsManager(private val context: Context) {
         cleanText: String,
         volume: Float,
         speechRate: Float,
+        hiddenMode: Boolean,
         onStart: (() -> Unit)?,
-        onComplete: (() -> Unit)?
+        onComplete: (() -> Unit)?,
+        onError: ((String) -> Unit)?
     ): Boolean {
         val instance = tts
         val cur = _state.value
         if (instance == null || !cur.isReady) {
-            AppLogger.w("系统离线 TTS 未就绪，仅以气泡展示台词")
+            val msg = "系统离线 TTS 未就绪"
+            if (hiddenMode) {
+                AppLogger.e("隐藏模式系统离线 TTS 不可用，禁止气泡假成功兜底")
+            } else {
+                AppLogger.w("系统离线 TTS 未就绪，仅以气泡展示台词")
+            }
             if (!cur.isInitializing) {
                 tryReconnectSystemTts("引擎未就绪或已断连")
+            }
+            if (hiddenMode) {
+                onError?.invoke(msg)
+                if (sessionSeq.get() == seq) {
+                    activeOnComplete = null
+                }
+                mainHandler.post { onComplete?.invoke() }
+                return false
             }
             activeSilentJob = scope.launch {
                 if (sessionSeq.get() != seq) return@launch
@@ -552,7 +592,7 @@ class TtsManager(private val context: Context) {
         }
 
         val utteranceId = UUID.randomUUID().toString()
-        callbacksMap[utteranceId] = SpeakCallbacks(onStart, onComplete)
+        callbacksMap[utteranceId] = SpeakCallbacks(onStart, onComplete, onError)
 
         runCatching { instance.setSpeechRate(speechRate) }
         if (cur.selectedVoiceName.isNotBlank()) {
@@ -572,8 +612,16 @@ class TtsManager(private val context: Context) {
 
         if (result == TextToSpeech.ERROR) {
             callbacksMap.remove(utteranceId)
-            AppLogger.e("系统 TTS speak() 返回 ERROR，已触发自动重连并降级为气泡展示")
+            AppLogger.e("系统 TTS speak() 返回 ERROR，已触发自动重连${if (hiddenMode) "（隐藏模式不上报假成功）" else "并降级为气泡展示"}")
             tryReconnectSystemTts("speak() 返回 ERROR")
+            if (hiddenMode) {
+                onError?.invoke("系统 TTS 调用失败（ERROR）")
+                if (sessionSeq.get() == seq) {
+                    activeOnComplete = null
+                }
+                mainHandler.post { onComplete?.invoke() }
+                return false
+            }
             activeSilentJob = scope.launch {
                 if (sessionSeq.get() != seq) return@launch
                 onStart?.invoke()
@@ -601,10 +649,34 @@ class TtsManager(private val context: Context) {
             activeOnComplete = null
             _state.update { it.copy(isSpeaking = false, isSynthesizing = false) }
             tryReconnectSystemTts("UtteranceProgressListener 等待超时")
-            cb.onStart?.invoke()
+            if (hiddenMode) {
+                cb.onError?.invoke("系统 TTS 朗读超时")
+            } else {
+                cb.onStart?.invoke()
+            }
             cb.onComplete?.invoke()
         }
         return true
+    }
+
+    private fun classifyTtsError(e: Throwable): String {
+        var cur: Throwable? = e
+        while (cur != null) {
+            when (cur) {
+                is SocketTimeoutException -> return "请求超时"
+                is ConnectException -> return "连接被拒绝/服务未启动"
+                is UnknownHostException -> return "域名或主机不可达"
+                is SocketException, is EOFException -> return "网络连接中断"
+            }
+            cur = cur.cause
+        }
+        val msg = e.localizedMessage.orEmpty()
+        return when {
+            "HTTP 401" in msg || "HTTP 403" in msg -> "鉴权失败"
+            "HTTP 404" in msg -> "接口路径不存在"
+            "HTTP 5" in msg -> "服务端内部错误"
+            else -> e.javaClass.simpleName
+        }
     }
 
     private fun speakWithOpenAi(
@@ -612,6 +684,7 @@ class TtsManager(private val context: Context) {
         text: String,
         emotion: String,
         cfg: VoiceSettings,
+        hiddenMode: Boolean,
         onStart: (() -> Unit)?,
         onComplete: (() -> Unit)?,
         onError: ((String) -> Unit)?
@@ -619,6 +692,9 @@ class TtsManager(private val context: Context) {
         activeOnComplete = onComplete
         _state.update { it.copy(isSynthesizing = true, isSpeaking = false) }
 
+        val effectiveTimeoutSec = cfg.openAiTimeoutSec
+            .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
+            .toLong()
         val reqConfig = OpenAiTtsRequestConfig(
             baseUrl = cfg.openAiBaseUrl,
             apiKey = cfg.openAiApiKey,
@@ -627,13 +703,14 @@ class TtsManager(private val context: Context) {
             speed = cfg.openAiSpeed,
             responseFormat = cfg.openAiFormat,
             instructionsTemplate = cfg.openAiInstructions,
-            readTimeoutSec = 120L
+            readTimeoutSec = effectiveTimeoutSec
         )
 
         val resolvedInstr = OpenAiTtsClient.resolveInstructions(cfg.openAiInstructions, emotion)
         AppLogger.tts(
             "OpenAI TTS 开始合成：model=${reqConfig.model}, voice=${reqConfig.voice}, " +
-                "format=${reqConfig.responseFormat}, speed=${String.format(Locale.US, "%.2f", reqConfig.speed)}" +
+                "format=${reqConfig.responseFormat}, speed=${String.format(Locale.US, "%.2f", reqConfig.speed)}, " +
+                "timeout=${effectiveTimeoutSec}s" +
                 if (resolvedInstr.isNotEmpty()) ", instructions=\"$resolvedInstr\"" else ""
         )
 
@@ -666,6 +743,7 @@ class TtsManager(private val context: Context) {
                     audioFile = fileToPlay,
                     fallbackText = text,
                     volume = latestVoiceSettings.volume.coerceIn(0f, 1f),
+                    hiddenMode = hiddenMode,
                     onStart = onStart,
                     onComplete = onComplete,
                     onError = onError
@@ -680,23 +758,87 @@ class TtsManager(private val context: Context) {
                     onComplete?.invoke()
                     return@launch
                 }
+                val category = classifyTtsError(e)
                 val errMsg = e.localizedMessage ?: e.javaClass.simpleName
-                AppLogger.e("OpenAI TTS 合成失败：$errMsg")
+                val fullErr = "[$category] $errMsg"
+                AppLogger.e("OpenAI TTS 合成失败（$category${if (hiddenMode) " · 隐身模式" else ""}）：$errMsg")
                 _state.update { it.copy(isSynthesizing = false, isSpeaking = false) }
-                onError?.invoke(errMsg)
+                onError?.invoke(fullErr)
 
-                // Still display bubble briefly so user sees the pet's line & busy lock never stalls
-                try {
-                    onStart?.invoke()
-                    val readMs = (text.length * 140L).coerceIn(1500L, 4000L)
-                    delay(readMs)
-                } finally {
+                if (hiddenMode) {
+                    // Hidden mode: NEVER fake bubble success; return immediately so coordinator counts failure & trips circuit breaker
                     if (sessionSeq.get() == seq) {
                         activeOnComplete = null
                     }
                     onComplete?.invoke()
+                } else {
+                    // Visible pet mode: still display bubble briefly so user sees the pet's line & busy lock never stalls
+                    try {
+                        onStart?.invoke()
+                        val readMs = (text.length * 140L).coerceIn(1500L, 4000L)
+                        delay(readMs)
+                    } finally {
+                        if (sessionSeq.get() == seq) {
+                            activeOnComplete = null
+                        }
+                        onComplete?.invoke()
+                    }
                 }
             }
+        }
+    }
+
+    private fun requestTransientAudioFocus(audioAttrs: AudioAttributes) {
+        val am = audioManager ?: return
+        synchronized(audioFocusLock) {
+            abandonAudioFocusLocked()
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(audioAttrs)
+                        .setWillPauseWhenDucked(false)
+                        .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                        .build()
+                    val granted = am.requestAudioFocus(req)
+                    if (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+                        granted == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+                    ) {
+                        activeAudioFocusRequest = req
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val granted = am.requestAudioFocus(
+                        audioFocusChangeListener,
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                    )
+                    if (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        hasLegacyAudioFocus = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        synchronized(audioFocusLock) {
+            abandonAudioFocusLocked()
+        }
+    }
+
+    private fun abandonAudioFocusLocked() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = activeAudioFocusRequest
+            activeAudioFocusRequest = null
+            if (req != null) {
+                runCatching { am.abandonAudioFocusRequest(req) }
+            }
+        }
+        if (hasLegacyAudioFocus) {
+            hasLegacyAudioFocus = false
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusChangeListener) }
         }
     }
 
@@ -705,6 +847,7 @@ class TtsManager(private val context: Context) {
         audioFile: File,
         fallbackText: String,
         volume: Float,
+        hiddenMode: Boolean,
         onStart: (() -> Unit)?,
         onComplete: (() -> Unit)?,
         onError: ((String) -> Unit)?
@@ -716,6 +859,11 @@ class TtsManager(private val context: Context) {
         val mp = MediaPlayer()
         activeMediaPlayer = mp
         val finished = AtomicBoolean(false)
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
 
         fun finishMedia(player: MediaPlayer) {
             if (!finished.compareAndSet(false, true)) return
@@ -730,6 +878,8 @@ class TtsManager(private val context: Context) {
                     deleteFileQuietly(audioFile)
                 }
             } finally {
+                // Unconditionally release transient audio focus in finally block
+                abandonAudioFocus()
                 deleteFileQuietly(audioFile)
                 if (sessionSeq.get() == seq) {
                     activeOnComplete = null
@@ -743,18 +893,14 @@ class TtsManager(private val context: Context) {
         activeMediaTimeoutJob = scope.launch {
             delay(MEDIA_PREPARE_TIMEOUT_MS)
             if (finished.get()) return@launch
-            AppLogger.w("MediaPlayer prepareAsync 超过 ${MEDIA_PREPARE_TIMEOUT_MS / 1000}s 未就绪，强制释放资源并解除忙碌锁")
+            AppLogger.e("MediaPlayer prepareAsync 超过 ${MEDIA_PREPARE_TIMEOUT_MS / 1000}s 未就绪，强制释放资源并解除忙碌锁")
             onError?.invoke("音频解码准备超时")
             finishMedia(mp)
         }
 
         try {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+            mp.setAudioAttributes(audioAttrs)
+            runCatching { mp.setWakeMode(appContext, PowerManager.PARTIAL_WAKE_LOCK) }
             mp.setDataSource(audioFile.absolutePath)
             mp.setVolume(volume, volume)
 
@@ -771,13 +917,14 @@ class TtsManager(private val context: Context) {
                 activeMediaTimeoutJob = scope.launch {
                     delay(playTimeoutMs)
                     if (finished.get()) return@launch
-                    AppLogger.w("MediaPlayer 播放等待超过 ${playTimeoutMs / 1000}s（音频时长 ${durationMs / 1000}s），强制释放资源并解除忙碌锁")
+                    AppLogger.e("MediaPlayer 播放等待超过 ${playTimeoutMs / 1000}s（音频时长 ${durationMs / 1000}s），强制释放资源并解除忙碌锁")
                     onError?.invoke("音频播放超时，已自动跳过")
                     finishMedia(player)
                 }
 
                 val liveVol = latestVoiceSettings.volume.coerceIn(0f, 1f)
                 runCatching { player.setVolume(liveVol, liveVol) }
+                requestTransientAudioFocus(audioAttrs)
                 _state.update { it.copy(isSynthesizing = false, isSpeaking = true) }
                 onStart?.invoke()
                 runCatching { player.start() }.onFailure { startErr ->
@@ -806,19 +953,27 @@ class TtsManager(private val context: Context) {
                 try {
                     releaseMediaPlayerAndDeleteFile()
                 } finally {
+                    abandonAudioFocus()
                     deleteFileQuietly(audioFile)
                 }
                 _state.update { it.copy(isSynthesizing = false, isSpeaking = false) }
                 onError?.invoke("无法加载音频文件：${e.localizedMessage ?: "格式不支持"}")
-                onStart?.invoke()
-                activeSilentJob = scope.launch {
-                    try {
-                        delay(1800L)
-                    } finally {
-                        if (sessionSeq.get() == seq) {
-                            activeOnComplete = null
+                if (hiddenMode) {
+                    if (sessionSeq.get() == seq) {
+                        activeOnComplete = null
+                    }
+                    onComplete?.invoke()
+                } else {
+                    onStart?.invoke()
+                    activeSilentJob = scope.launch {
+                        try {
+                            delay(1800L)
+                        } finally {
+                            if (sessionSeq.get() == seq) {
+                                activeOnComplete = null
+                            }
+                            onComplete?.invoke()
                         }
-                        onComplete?.invoke()
                     }
                 }
             }
@@ -876,14 +1031,18 @@ class TtsManager(private val context: Context) {
     private fun releaseMediaPlayerAndDeleteFile() {
         val player = activeMediaPlayer
         activeMediaPlayer = null
-        if (player != null) {
-            runCatching {
-                if (player.isPlaying) {
-                    player.stop()
+        try {
+            if (player != null) {
+                runCatching {
+                    if (player.isPlaying) {
+                        player.stop()
+                    }
                 }
+                runCatching { player.reset() }
+                runCatching { player.release() }
             }
-            runCatching { player.reset() }
-            runCatching { player.release() }
+        } finally {
+            abandonAudioFocus()
         }
 
         val file = activeTempFile

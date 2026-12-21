@@ -89,6 +89,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aipet.android.data.BrainChannel
 import com.aipet.android.data.BrainSettings
 import com.aipet.android.network.OpenAiEndpointKind
 import com.aipet.android.network.UrlUtils
@@ -122,6 +123,7 @@ fun BrainScreen(
         temperature: Float,
         disableThinking: Boolean,
         reasoningEffort: String,
+        timeoutSec: Int,
         onSaved: (() -> Unit)?
     ) -> Unit,
     onSwitchChannel: (String) -> Unit,
@@ -245,7 +247,7 @@ private fun ModelAndWatchSubTab(
     petState: PetUiRuntimeState,
     modelFetchState: ModelFetchUiState,
     unsavedGuard: UnsavedGuardController,
-    onSaveChannel: (String, String, String, String, Float, Boolean, String, (() -> Unit)?) -> Unit,
+    onSaveChannel: (String, String, String, String, Float, Boolean, String, Int, (() -> Unit)?) -> Unit,
     onSwitchChannel: (String) -> Unit,
     onRenameChannel: (String, String) -> Unit,
     onDeleteChannel: (String) -> Unit,
@@ -274,20 +276,28 @@ private fun ModelAndWatchSubTab(
     var reasoningEffort by remember(brainSettings.activeChannelName, brainSettings.reasoningEffort) {
         mutableStateOf(brainSettings.reasoningEffort)
     }
+    var timeoutInput by remember(brainSettings.activeChannelName, brainSettings.timeoutSec) {
+        mutableStateOf(brainSettings.timeoutSec.toString())
+    }
+
+    val resolvedTimeoutSec = (timeoutInput.trim().toIntOrNull() ?: brainSettings.timeoutSec)
+        .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
 
     var memoryInputText by remember(brainSettings.memorySize) {
         mutableStateOf(brainSettings.memorySize.toString())
     }
 
     val isDirty = remember(
-        baseUrl, apiKey, model, temperature, disableThinking, reasoningEffort, brainSettings
+        baseUrl, apiKey, model, temperature, disableThinking, reasoningEffort, timeoutInput, brainSettings
     ) {
+        val parsedTimeout = timeoutInput.trim().toIntOrNull()
         baseUrl.trim() != brainSettings.baseUrl.trim() ||
             apiKey.trim() != brainSettings.apiKey.trim() ||
             model.trim() != brainSettings.model.trim() ||
             abs(temperature - brainSettings.temperature) > 0.001f ||
             disableThinking != brainSettings.disableThinking ||
-            reasoningEffort != brainSettings.reasoningEffort
+            reasoningEffort != brainSettings.reasoningEffort ||
+            parsedTimeout != brainSettings.timeoutSec
     }
 
     val resetDraftToSaved = {
@@ -297,12 +307,16 @@ private fun ModelAndWatchSubTab(
         temperature = brainSettings.temperature
         disableThinking = brainSettings.disableThinking
         reasoningEffort = brainSettings.reasoningEffort
+        timeoutInput = brainSettings.timeoutSec.toString()
     }
 
     SideEffect {
         unsavedGuard.sectionName = s.brainApiGuardName
         unsavedGuard.isDirtyProvider = { isDirty }
         unsavedGuard.saveAction = { onSaved ->
+            val clampedTimeout = (timeoutInput.trim().toIntOrNull() ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+                .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
+            timeoutInput = clampedTimeout.toString()
             onSaveChannel(
                 brainSettings.activeChannelName,
                 baseUrl,
@@ -311,6 +325,7 @@ private fun ModelAndWatchSubTab(
                 temperature,
                 disableThinking,
                 reasoningEffort,
+                clampedTimeout,
                 onSaved
             )
         }
@@ -344,7 +359,8 @@ private fun ModelAndWatchSubTab(
         model = model.trim(),
         temperature = temperature,
         disableThinking = disableThinking,
-        reasoningEffort = reasoningEffort
+        reasoningEffort = reasoningEffort,
+        timeoutSec = resolvedTimeoutSec
     )
 
     LazyColumn(
@@ -450,6 +466,9 @@ private fun ModelAndWatchSubTab(
                     ) {
                         Button(
                             onClick = {
+                                val clampedTimeout = (timeoutInput.trim().toIntOrNull() ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+                                    .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
+                                timeoutInput = clampedTimeout.toString()
                                 onSaveChannel(
                                     brainSettings.activeChannelName,
                                     baseUrl,
@@ -458,6 +477,7 @@ private fun ModelAndWatchSubTab(
                                     temperature,
                                     disableThinking,
                                     reasoningEffort,
+                                    clampedTimeout,
                                     null
                                 )
                             },
@@ -727,6 +747,27 @@ private fun ModelAndWatchSubTab(
                             }
                         }
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Request Timeout (seconds)
+                    val parsedBrainTimeout = timeoutInput.trim().toIntOrNull()
+                    val isBrainTimeoutOutOfRange = parsedBrainTimeout == null ||
+                        parsedBrainTimeout !in BrainChannel.MIN_TIMEOUT_SEC..BrainChannel.MAX_TIMEOUT_SEC
+                    OutlinedTextField(
+                        value = timeoutInput,
+                        onValueChange = { raw ->
+                            timeoutInput = raw.filter { it.isDigit() }.take(3)
+                        },
+                        label = { Text(s.brainTimeoutLabel) },
+                        placeholder = { Text(BrainChannel.DEFAULT_TIMEOUT_SEC.toString()) },
+                        supportingText = { Text(s.brainTimeoutSupporting) },
+                        isError = timeoutInput.isNotEmpty() && isBrainTimeoutOutOfRange,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
                 }
             }
         }
@@ -986,7 +1027,20 @@ private fun ModelAndWatchSubTab(
             onDismiss = { showSaveAsDialog = false },
             onConfirm = { newName ->
                 showSaveAsDialog = false
-                onSaveChannel(newName, baseUrl, apiKey, model, temperature, disableThinking, reasoningEffort, null)
+                val clampedTimeout = (timeoutInput.trim().toIntOrNull() ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+                    .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
+                timeoutInput = clampedTimeout.toString()
+                onSaveChannel(
+                    newName,
+                    baseUrl,
+                    apiKey,
+                    model,
+                    temperature,
+                    disableThinking,
+                    reasoningEffort,
+                    clampedTimeout,
+                    null
+                )
             }
         )
     }
@@ -997,6 +1051,9 @@ private fun ModelAndWatchSubTab(
             sectionName = s.brainChannelGuardFmt(brainSettings.activeChannelName),
             onSaveAndContinue = {
                 pendingChannelSwitch = null
+                val clampedTimeout = (timeoutInput.trim().toIntOrNull() ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+                    .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
+                timeoutInput = clampedTimeout.toString()
                 onSaveChannel(
                     brainSettings.activeChannelName,
                     baseUrl,
@@ -1004,7 +1061,8 @@ private fun ModelAndWatchSubTab(
                     model,
                     temperature,
                     disableThinking,
-                    reasoningEffort
+                    reasoningEffort,
+                    clampedTimeout
                 ) {
                     onSwitchChannel(targetSwitchChannel)
                 }

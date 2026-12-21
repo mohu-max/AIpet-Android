@@ -7,12 +7,16 @@ data class BrainChannel(
     val model: String = DEFAULT_MODEL,
     val temperature: Float = 0.85f,
     val disableThinking: Boolean = true,
-    val reasoningEffort: String = "low"
+    val reasoningEffort: String = "low",
+    val timeoutSec: Int = DEFAULT_TIMEOUT_SEC
 ) {
     companion object {
         const val DEFAULT_CHANNEL_NAME = "默认渠道"
         const val DEFAULT_BASE_URL = "https://api.deepseek.com"
         const val DEFAULT_MODEL = "deepseek-chat"
+        const val DEFAULT_TIMEOUT_SEC = 60
+        const val MIN_TIMEOUT_SEC = 10
+        const val MAX_TIMEOUT_SEC = 600
         val VALID_REASONING_EFFORTS = listOf("low", "medium", "high")
     }
 }
@@ -37,7 +41,7 @@ data class BrainSettings(
     val diffThreshold: Float = 3.0f,
     val memorySize: Int = 8,
     val unlimitedMemory: Boolean = false,
-    val timeoutSec: Int = 45,
+    val timeoutSec: Int = BrainChannel.DEFAULT_TIMEOUT_SEC,
     val maxConsecutiveErrors: Int = 3,
     val appendFormatPrompt: Boolean = true,
     val formatPromptText: String = BrainDefaults.DEFAULT_FORMAT_PROMPT,

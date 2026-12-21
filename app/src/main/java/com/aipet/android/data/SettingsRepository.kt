@@ -11,9 +11,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aipet.android.monitor.PersistedDailyTokens
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -36,10 +38,16 @@ data class AppSettings(
 ) {
     companion object {
         const val DEFAULT_TEST_TEXT = "主人你好呀！我是 AIpet 桌宠，双击我可以随时呼叫我哦~"
+        const val MIN_PET_SCALE = 0.5f
+        const val MAX_PET_SCALE = 4.0f
     }
 }
 
 class SettingsRepository(private val context: Context) {
+
+    @Volatile
+    var cachedSettings: AppSettings? = null
+        private set
 
     private object Keys {
         // Phase 1
@@ -88,6 +96,7 @@ class SettingsRepository(private val context: Context) {
         val TTS_OPENAI_SPEED = floatPreferencesKey("tts_openai_speed")
         val TTS_OPENAI_FORMAT = stringPreferencesKey("tts_openai_format")
         val TTS_OPENAI_INSTRUCTIONS = stringPreferencesKey("tts_openai_instructions")
+        val TTS_OPENAI_TIMEOUT_SEC = intPreferencesKey("tts_openai_timeout_sec")
 
         // Phase 2B - Appearance (Skins, Scale & Saved Position)
         val PET_ACTIVE_SKIN_ID = stringPreferencesKey("pet_active_skin_id")
@@ -102,6 +111,8 @@ class SettingsRepository(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         // Brain channels
         val rawChannels = decodeBrainChannels(prefs[Keys.BRAIN_CHANNELS_JSON])
+        val savedBrainTimeout = (prefs[Keys.BRAIN_TIMEOUT_SEC] ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+            .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
         val fallbackChannel = BrainChannel(
             name = BrainChannel.DEFAULT_CHANNEL_NAME,
             baseUrl = prefs[Keys.BRAIN_BASE_URL] ?: BrainChannel.DEFAULT_BASE_URL,
@@ -109,7 +120,8 @@ class SettingsRepository(private val context: Context) {
             model = prefs[Keys.BRAIN_MODEL] ?: BrainChannel.DEFAULT_MODEL,
             temperature = (prefs[Keys.BRAIN_TEMPERATURE] ?: 0.85f).coerceIn(0f, 2f),
             disableThinking = prefs[Keys.BRAIN_DISABLE_THINKING] ?: true,
-            reasoningEffort = normalizeEffort(prefs[Keys.BRAIN_REASONING_EFFORT])
+            reasoningEffort = normalizeEffort(prefs[Keys.BRAIN_REASONING_EFFORT]),
+            timeoutSec = savedBrainTimeout
         )
         val channels = if (rawChannels.isEmpty()) listOf(fallbackChannel) else rawChannels
         val savedActiveChannel = prefs[Keys.BRAIN_ACTIVE_CHANNEL] ?: channels.first().name
@@ -140,7 +152,8 @@ class SettingsRepository(private val context: Context) {
             diffThreshold = (prefs[Keys.BRAIN_DIFF_THRESHOLD] ?: 3.0f).coerceIn(0.5f, 30.0f),
             memorySize = (prefs[Keys.BRAIN_MEMORY_SIZE] ?: 8).coerceAtLeast(0),
             unlimitedMemory = prefs[Keys.BRAIN_UNLIMITED_MEMORY] ?: false,
-            timeoutSec = (prefs[Keys.BRAIN_TIMEOUT_SEC] ?: 45).coerceIn(15, 180),
+            timeoutSec = (prefs[Keys.BRAIN_TIMEOUT_SEC] ?: activeChannel.timeoutSec)
+                .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC),
             maxConsecutiveErrors = (prefs[Keys.BRAIN_MAX_CONSECUTIVE_ERRORS] ?: 3).coerceIn(1, 10),
             appendFormatPrompt = prefs[Keys.BRAIN_APPEND_FORMAT_PROMPT] ?: true,
             formatPromptText = prefs[Keys.BRAIN_FORMAT_PROMPT_TEXT] ?: BrainDefaults.DEFAULT_FORMAT_PROMPT,
@@ -150,6 +163,8 @@ class SettingsRepository(private val context: Context) {
 
         // Voice / OpenAI TTS channels
         val rawTtsChannels = decodeTtsChannels(prefs[Keys.TTS_CHANNELS_JSON])
+        val savedTtsTimeout = (prefs[Keys.TTS_OPENAI_TIMEOUT_SEC] ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+            .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
         val fallbackTtsChannel = OpenAiTtsChannel(
             name = OpenAiTtsChannel.DEFAULT_CHANNEL_NAME,
             baseUrl = prefs[Keys.TTS_OPENAI_BASE_URL] ?: OpenAiTtsChannel.DEFAULT_BASE_URL,
@@ -158,7 +173,8 @@ class SettingsRepository(private val context: Context) {
             voice = prefs[Keys.TTS_OPENAI_VOICE] ?: OpenAiTtsChannel.DEFAULT_VOICE,
             speed = (prefs[Keys.TTS_OPENAI_SPEED] ?: 1.0f).coerceIn(0.5f, 2.0f),
             responseFormat = normalizeAudioFormat(prefs[Keys.TTS_OPENAI_FORMAT]),
-            instructions = prefs[Keys.TTS_OPENAI_INSTRUCTIONS] ?: ""
+            instructions = prefs[Keys.TTS_OPENAI_INSTRUCTIONS] ?: "",
+            timeoutSec = savedTtsTimeout
         )
         val ttsChannels = if (rawTtsChannels.isEmpty()) listOf(fallbackTtsChannel) else rawTtsChannels
         val savedActiveTtsChannel = prefs[Keys.TTS_ACTIVE_CHANNEL] ?: ttsChannels.first().name
@@ -186,6 +202,8 @@ class SettingsRepository(private val context: Context) {
             openAiSpeed = (prefs[Keys.TTS_OPENAI_SPEED] ?: activeTtsChannel.speed).coerceIn(0.5f, 2.0f),
             openAiFormat = normalizeAudioFormat(prefs[Keys.TTS_OPENAI_FORMAT] ?: activeTtsChannel.responseFormat),
             openAiInstructions = prefs[Keys.TTS_OPENAI_INSTRUCTIONS] ?: activeTtsChannel.instructions,
+            openAiTimeoutSec = (prefs[Keys.TTS_OPENAI_TIMEOUT_SEC] ?: activeTtsChannel.timeoutSec)
+                .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC),
             testText = ttsTestText,
             testEmotion = prefs[Keys.TTS_TEST_EMOTION] ?: ""
         )
@@ -201,17 +219,26 @@ class SettingsRepository(private val context: Context) {
             brain = brain,
             voice = voice,
             activeSkinId = prefs[Keys.PET_ACTIVE_SKIN_ID] ?: "",
-            petScale = (prefs[Keys.PET_SCALE] ?: 1.0f).coerceIn(0.5f, 2.0f),
+            petScale = (prefs[Keys.PET_SCALE] ?: 1.0f).coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE),
             petPosXRatio = prefs[Keys.PET_POS_X_RATIO],
             petPosYRatio = prefs[Keys.PET_POS_Y_RATIO]
-        )
+        ).also {
+            cachedSettings = it
+        }
     }
 
     val dailyTokensFlow: Flow<PersistedDailyTokens> = context.dataStore.data.map { prefs ->
         decodeDailyTokens(prefs[Keys.DAILY_TOKENS_JSON])
     }
 
-    suspend fun getSnapshot(): AppSettings = settingsFlow.first()
+    suspend fun getSnapshot(): AppSettings = settingsFlow.first().also { cachedSettings = it }
+
+    fun getSnapshotBlocking(): AppSettings {
+        cachedSettings?.let { return it }
+        return runCatching {
+            runBlocking(Dispatchers.IO) { getSnapshot() }
+        }.getOrElse { AppSettings() }
+    }
 
     // ---------------- Phase 1 Theme & System TTS ----------------
 
@@ -269,7 +296,8 @@ class SettingsRepository(private val context: Context) {
         voice: String,
         speed: Float,
         responseFormat: String,
-        instructions: String
+        instructions: String,
+        timeoutSec: Int = OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC
     ) {
         val cleanName = channelName.trim()
         require(cleanName.isNotEmpty()) { "渠道名称不能为空" }
@@ -282,7 +310,8 @@ class SettingsRepository(private val context: Context) {
             voice = voice.trim(),
             speed = speed.coerceIn(0.5f, 2.0f),
             responseFormat = normalizeAudioFormat(responseFormat),
-            instructions = instructions.trim()
+            instructions = instructions.trim(),
+            timeoutSec = timeoutSec.coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
         )
 
         context.dataStore.edit { prefs ->
@@ -332,7 +361,9 @@ class SettingsRepository(private val context: Context) {
                         voice = prefs[Keys.TTS_OPENAI_VOICE] ?: OpenAiTtsChannel.DEFAULT_VOICE,
                         speed = (prefs[Keys.TTS_OPENAI_SPEED] ?: 1.0f).coerceIn(0.5f, 2.0f),
                         responseFormat = normalizeAudioFormat(prefs[Keys.TTS_OPENAI_FORMAT]),
-                        instructions = prefs[Keys.TTS_OPENAI_INSTRUCTIONS] ?: ""
+                        instructions = prefs[Keys.TTS_OPENAI_INSTRUCTIONS] ?: "",
+                        timeoutSec = (prefs[Keys.TTS_OPENAI_TIMEOUT_SEC] ?: OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                            .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
                     )
                 )
             }
@@ -377,14 +408,16 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setPetScale(scale: Float) {
-        context.dataStore.edit { it[Keys.PET_SCALE] = scale.coerceIn(0.5f, 2.0f) }
+        context.dataStore.edit {
+            it[Keys.PET_SCALE] = scale.coerceIn(AppSettings.MIN_PET_SCALE, AppSettings.MAX_PET_SCALE)
+        }
     }
 
     suspend fun setPetPositionRatio(xRatio: Float, yRatio: Float) {
         if (!xRatio.isFinite() || !yRatio.isFinite()) return
         context.dataStore.edit {
-            it[Keys.PET_POS_X_RATIO] = xRatio.coerceIn(-0.5f, 1.5f)
-            it[Keys.PET_POS_Y_RATIO] = yRatio.coerceIn(-0.3f, 1.5f)
+            it[Keys.PET_POS_X_RATIO] = xRatio.coerceIn(-0.8f, 1.8f)
+            it[Keys.PET_POS_Y_RATIO] = yRatio.coerceIn(-0.5f, 1.8f)
         }
     }
 
@@ -419,7 +452,8 @@ class SettingsRepository(private val context: Context) {
         model: String,
         temperature: Float,
         disableThinking: Boolean,
-        reasoningEffort: String
+        reasoningEffort: String,
+        timeoutSec: Int = BrainChannel.DEFAULT_TIMEOUT_SEC
     ) {
         val cleanName = channelName.trim()
         require(cleanName.isNotEmpty()) { "渠道名称不能为空" }
@@ -431,7 +465,8 @@ class SettingsRepository(private val context: Context) {
             model = model.trim(),
             temperature = temperature.coerceIn(0f, 2f),
             disableThinking = disableThinking,
-            reasoningEffort = normalizeEffort(reasoningEffort)
+            reasoningEffort = normalizeEffort(reasoningEffort),
+            timeoutSec = timeoutSec.coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
         )
 
         context.dataStore.edit { prefs ->
@@ -480,7 +515,9 @@ class SettingsRepository(private val context: Context) {
                         model = prefs[Keys.BRAIN_MODEL] ?: BrainChannel.DEFAULT_MODEL,
                         temperature = prefs[Keys.BRAIN_TEMPERATURE] ?: 0.85f,
                         disableThinking = prefs[Keys.BRAIN_DISABLE_THINKING] ?: true,
-                        reasoningEffort = normalizeEffort(prefs[Keys.BRAIN_REASONING_EFFORT])
+                        reasoningEffort = normalizeEffort(prefs[Keys.BRAIN_REASONING_EFFORT]),
+                        timeoutSec = (prefs[Keys.BRAIN_TIMEOUT_SEC] ?: BrainChannel.DEFAULT_TIMEOUT_SEC)
+                            .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
                     )
                 )
             }
@@ -632,6 +669,7 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.BRAIN_TEMPERATURE] = ch.temperature
         prefs[Keys.BRAIN_DISABLE_THINKING] = ch.disableThinking
         prefs[Keys.BRAIN_REASONING_EFFORT] = ch.reasoningEffort
+        prefs[Keys.BRAIN_TIMEOUT_SEC] = ch.timeoutSec.coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
     }
 
     private fun writeActiveTtsFields(prefs: MutablePreferences, ch: OpenAiTtsChannel) {
@@ -642,6 +680,10 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.TTS_OPENAI_SPEED] = ch.speed
         prefs[Keys.TTS_OPENAI_FORMAT] = ch.responseFormat
         prefs[Keys.TTS_OPENAI_INSTRUCTIONS] = ch.instructions
+        prefs[Keys.TTS_OPENAI_TIMEOUT_SEC] = ch.timeoutSec.coerceIn(
+            OpenAiTtsChannel.MIN_TIMEOUT_SEC,
+            OpenAiTtsChannel.MAX_TIMEOUT_SEC
+        )
     }
 
     private fun normalizeEffort(raw: String?): String {
@@ -666,6 +708,7 @@ class SettingsRepository(private val context: Context) {
                     put("temperature", ch.temperature.toDouble())
                     put("disableThinking", ch.disableThinking)
                     put("reasoningEffort", ch.reasoningEffort)
+                    put("timeoutSec", ch.timeoutSec)
                 }
             )
         }
@@ -689,7 +732,9 @@ class SettingsRepository(private val context: Context) {
                             model = obj.optString("model", BrainChannel.DEFAULT_MODEL),
                             temperature = obj.optDouble("temperature", 0.85).toFloat().coerceIn(0f, 2f),
                             disableThinking = obj.optBoolean("disableThinking", true),
-                            reasoningEffort = normalizeEffort(obj.optString("reasoningEffort", "low"))
+                            reasoningEffort = normalizeEffort(obj.optString("reasoningEffort", "low")),
+                            timeoutSec = obj.optInt("timeoutSec", BrainChannel.DEFAULT_TIMEOUT_SEC)
+                                .coerceIn(BrainChannel.MIN_TIMEOUT_SEC, BrainChannel.MAX_TIMEOUT_SEC)
                         )
                     )
                 }
@@ -710,6 +755,7 @@ class SettingsRepository(private val context: Context) {
                     put("speed", ch.speed.toDouble())
                     put("responseFormat", ch.responseFormat)
                     put("instructions", ch.instructions)
+                    put("timeoutSec", ch.timeoutSec)
                 }
             )
         }
@@ -734,7 +780,9 @@ class SettingsRepository(private val context: Context) {
                             voice = obj.optString("voice", OpenAiTtsChannel.DEFAULT_VOICE),
                             speed = obj.optDouble("speed", 1.0).toFloat().coerceIn(0.5f, 2.0f),
                             responseFormat = normalizeAudioFormat(obj.optString("responseFormat", OpenAiTtsChannel.DEFAULT_FORMAT)),
-                            instructions = obj.optString("instructions", "")
+                            instructions = obj.optString("instructions", ""),
+                            timeoutSec = obj.optInt("timeoutSec", OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC)
+                                .coerceIn(OpenAiTtsChannel.MIN_TIMEOUT_SEC, OpenAiTtsChannel.MAX_TIMEOUT_SEC)
                         )
                     )
                 }

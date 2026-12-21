@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -20,9 +21,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -37,7 +41,7 @@ data class OpenAiTtsRequestConfig(
     val speed: Float = 1.0f,
     val responseFormat: String = OpenAiTtsChannel.DEFAULT_FORMAT,
     val instructionsTemplate: String = "",
-    val readTimeoutSec: Long = 120L
+    val readTimeoutSec: Long = OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC.toLong()
 )
 
 data class OpenAiTtsSynthesisResult(
@@ -51,22 +55,24 @@ data class OpenAiTtsSynthesisResult(
  * OpenAI 兼容 /audio/speech 合成客户端：
  * - 复用 UrlUtils 智能补全与 # 原样直连规则；
  * - API Key 为空时不带 Authorization 头（兼容局域网免密 CosyVoice 3 API）；
- * - 读取超时 >= 120 秒（适配本地微调模型首次切换加载耗时）；
+ * - 读取超时默认 180 秒，支持 10~600 秒手动配置（适配本地微调模型冷启动与长句合成）；
  * - instructions 模板支持 {emotion} 替换；遇 400/422 自动移除 instructions 重试一次并记 WARN 日志；
+ * - 仅对连接中断类异常（SocketException / EOFException，绝不对 SocketTimeoutException）延迟 400ms 重试 1 次；
  * - 协程取消时立即取消底层 OkHttp Call 并清理残留临时文件。
  */
 class OpenAiTtsClient(
     private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC.toLong(), TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(135, TimeUnit.SECONDS)
+        .callTimeout(OpenAiTtsChannel.DEFAULT_TIMEOUT_SEC.toLong() + 20L, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
 
     companion object {
         const val TEMP_FILE_PREFIX = "aipet_tts_"
+        private const val DISCONNECT_RETRY_DELAY_MS = 400L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun resolveInstructions(template: String, emotion: String): String {
@@ -78,6 +84,20 @@ class OpenAiTtsClient(
             } else {
                 cleanTpl
             }
+        }
+
+        /**
+         * 仅对底层 TCP 连接中断类异常（SocketException / EOFException）放行重试；
+         * 严禁对 SocketTimeoutException 重试（避免在长句或慢速推理超时后重复发请求雪崩）。
+         */
+        private fun isRetryableDisconnectError(e: Throwable): Boolean {
+            var cur: Throwable? = e
+            while (cur != null) {
+                if (cur is SocketTimeoutException) return false
+                if (cur is SocketException || cur is EOFException) return true
+                cur = cur.cause
+            }
+            return false
         }
     }
 
@@ -103,8 +123,11 @@ class OpenAiTtsClient(
         val cleanSpeed = config.speed.coerceIn(0.5f, 2.0f)
         val resolvedInstructions = resolveInstructions(config.instructionsTemplate, emotion)
 
-        val effectiveReadTimeout = config.readTimeoutSec.coerceIn(30L, 120L)
-        val effectiveCallTimeout = (effectiveReadTimeout + 15L).coerceAtMost(135L)
+        val effectiveReadTimeout = config.readTimeoutSec.coerceIn(
+            OpenAiTtsChannel.MIN_TIMEOUT_SEC.toLong(),
+            OpenAiTtsChannel.MAX_TIMEOUT_SEC.toLong()
+        )
+        val effectiveCallTimeout = effectiveReadTimeout + 20L
         val client = baseHttpClient.newBuilder()
             .connectTimeout(20L, TimeUnit.SECONDS)
             .readTimeout(effectiveReadTimeout, TimeUnit.SECONDS)
@@ -125,8 +148,11 @@ class OpenAiTtsClient(
 
         val startNs = System.nanoTime()
         var droppedInstructions = false
+        var retriedDisconnect = false
 
-        for (attempt in 0 until 2) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+
             val reqBuilder = Request.Builder()
                 .url(ep.finalEndpoint)
                 .header("Content-Type", "application/json")
@@ -143,14 +169,16 @@ class OpenAiTtsClient(
                     runCatching { call.cancel() }
                 }
             }
+            var shouldRetryLoop = false
             try {
                 val response = call.awaitResponse()
 
                 response.use { resp ->
-                    if ((resp.code == 400 || resp.code == 422) && payload.has("instructions") && attempt == 0) {
+                    if ((resp.code == 400 || resp.code == 422) && payload.has("instructions") && !droppedInstructions) {
                         val errSnippet = runCatching { resp.body?.string().orEmpty().trim().take(200) }.getOrDefault("")
                         payload.remove("instructions")
                         droppedInstructions = true
+                        shouldRetryLoop = true
                         AppLogger.w(
                             "OpenAI TTS 接口返回 HTTP ${resp.code}，已自动去掉 instructions 参数重试一次" +
                                 if (errSnippet.isNotEmpty()) "（原因：$errSnippet）" else ""
@@ -220,9 +248,26 @@ class OpenAiTtsClient(
                         throw e
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (!retriedDisconnect && isRetryableDisconnectError(e)) {
+                    retriedDisconnect = true
+                    shouldRetryLoop = true
+                    AppLogger.w(
+                        "OpenAI TTS 连接中断（${e.javaClass.simpleName}: ${e.localizedMessage ?: "disconnected"}），" +
+                            "${DISCONNECT_RETRY_DELAY_MS}ms 后自动重连重试 1 次"
+                    )
+                    delay(DISCONNECT_RETRY_DELAY_MS)
+                } else {
+                    throw e
+                }
             } finally {
                 cancelHandle?.dispose()
             }
+
+            if (!shouldRetryLoop) break
         }
 
         throw RuntimeException("OpenAI TTS 降级重试后仍未成功返回音频")
