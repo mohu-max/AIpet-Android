@@ -1,6 +1,6 @@
 # AIpet Android
 
-> 🌐 **国内免翻墙直链下载官网**：[https://22339999.xyz/aipet/](https://22339999.xyz/aipet/)（免网盘 · 自动同步最新版 APK / ZIP）  
+> 🌐 **国内免翻墙直链下载官网**：[https://mewpix.com/aipet/](https://mewpix.com/aipet/)（免网盘 · 自动同步最新版 APK / ZIP）
 > 💻 **Windows 桌面版传送门**：[AIpet (Windows 桌面端)](https://github.com/mohu-max/AIpet)
 
 一款开源的 Android 悬浮 AI 桌宠应用（Jetpack Compose + Material 3），支持跨应用悬浮陪伴与防误触精准热区拖拽、贴边半藏、熄屏自动暂停看屏、纯内存隐私看屏吐槽、多模态 VLM 主动对话与**持久化无限制记忆**、全局**中英文双语一键热切换**、思考跳动小点点与 4 种情绪特效、纯气泡静音模式与双语音引擎（Android 原生离线 TTS / OpenAI 兼容 TTS，完美支持本地 CosyVoice 3 API）、相册导入 PNG/GIF/WebP 自定义立绘，以及实时 Token 消耗统计、彩色运行日志监控与双源版本更新检测。
@@ -51,7 +51,7 @@
 ## 🔒 隐私与数据安全说明
 
 - **截屏全程仅在内存处理，绝不落盘**：`MediaProjection` 截取的画面仅在内存中完成帧间差异检测、遮罩悬浮小人及气泡区域（防自拍误触发）与 JPEG 压缩编码，**绝不写入手机相册、SD 卡或任何本地存储文件**。
-- **匿名只读版本更新查询**：软件启动时仅向 `https://22339999.xyz/aipet/version.json`（失败时自动回退至 GitHub Releases API `https://api.github.com/repos/mohu-max/AIpet-Android/releases/latest`）发起一次匿名只读版本查询，**不携带任何用户数据、截图或配置信息**，无任何遥测上报或统计追踪。
+- **匿名只读版本更新查询**：软件启动时仅向 `https://mewpix.com/aipet/version.json`（失败时自动回退至 GitHub Releases API `https://api.github.com/repos/mohu-max/AIpet-Android/releases/latest`）发起一次匿名只读版本查询，**不携带任何用户数据、截图或配置信息**，无任何遥测上报或统计追踪。
 - **其余网络请求仅发往用户自配 API，零中转**：除上述匿名版本查询外，所有截屏图像与文字均直接发送至用户在「大脑 / 语音」页面自行填写的 API 地址（含你自建的局域网/本地模型服务），无任何官方后台或中转服务器。
 - **凭证与记忆仅保存在本机**：用户填写的 API Key 与配置仅存储于本机应用私有 DataStore 目录，会话记忆仅保存于私有 `filesDir/memory_history.json`（滚动上限 10,000 条，可随时一键清空）。
 

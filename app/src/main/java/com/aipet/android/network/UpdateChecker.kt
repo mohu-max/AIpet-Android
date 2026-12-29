@@ -26,7 +26,7 @@ data class UpdateCheckState(
 ) {
     /**
      * 按当前界面语言分流下载地址：
-     * - 中文界面 (zh)：优先打开免翻墙博客直链页（主源 `url`，兜底 `https://22339999.xyz/aipet/`）
+     * - 中文界面 (zh)：优先打开免翻墙博客直链页（主源 `url`，兜底 `https://mewpix.com/aipet/`）
      * - 英文界面 (en)：打开 GitHub Releases（备源拿到的 `html_url`，兜底 `releases/latest`）
      */
     fun resolveDownloadUrl(isEnglish: Boolean): String {
@@ -52,7 +52,7 @@ data class UpdateCheckResult(
 
 /**
  * 双源容灾版本更新检测器：
- * 1. 优先请求国内免翻墙动态镜像接口 `https://22339999.xyz/aipet/version.json`（超时 8 秒）；
+ * 1. 优先请求国内免翻墙动态镜像接口 `https://mewpix.com/aipet/version.json`（超时 8 秒）；
  * 2. 若主源网络失败或解析异常，自动静默回退 GitHub Releases API `https://api.github.com/repos/mohu-max/AIpet-Android/releases/latest`；
  * 3. 启动静默检测遇网络错误不弹窗不打扰；手动检查时向 UI 返回精确状态。
  */
@@ -60,8 +60,8 @@ class UpdateChecker {
 
     companion object {
         const val GITHUB_REPO = "mohu-max/AIpet-Android"
-        const val PRIMARY_VERSION_URL = "https://22339999.xyz/aipet/version.json"
-        const val DEFAULT_CN_DOWNLOAD_URL = "https://22339999.xyz/aipet/"
+        const val PRIMARY_VERSION_URL = "https://mewpix.com/aipet/version.json"
+        const val DEFAULT_CN_DOWNLOAD_URL = "https://mewpix.com/aipet/"
         const val GITHUB_LATEST_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
         const val DEFAULT_GITHUB_RELEASES_URL = "https://github.com/$GITHUB_REPO/releases/latest"
 
